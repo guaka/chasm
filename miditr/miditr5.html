@@ -880,6 +880,7 @@
     </div>
 
     <script src="../midi-synths.js"></script>
+    <script src="../midi-scheduler.js"></script>
     <script>
         // State management
         const state = {
@@ -905,15 +906,11 @@
             activeNotes: new Map(), // Track active MIDI notes per channel
             channelRepetition: {}, // Map channel -> {tickInterval, countdown, volMod, note, baseVelocity} for Qxy effect (repetition)
             channelArpeggio: {}, // Map channel -> {baseNote, semitone1, semitone2, tick, velocity} for Jxy effect (arpeggio)
-            lastTickTime: 0,
+            playingRow: 0,
             lastMidiClockTime: 0,
             midiClockCounter: 0,
-            midiClockTimer: null,
-            estimatedBpm: 0, // Calculated from actual MIDI clock timing
+            estimatedBpm: 0, // Calculated from scheduled MIDI clock timing
             midiClockIntervals: [], // Store recent clock intervals for BPM calculation
-            stepTimer: null,
-            scheduledMidiClockTime: 0,
-            scheduledStepTime: 0,
             maxChannels: 256, // Maximum channels like Schism Tracker
             currentOctave: 4, // Default octave for note entry
             noteEntryBuffer: '', // Buffer for note entry (e.g., "C#4")
@@ -935,13 +932,6 @@
             syncStartTime: 0, // Timestamp when master started playback
             heartbeatInterval: null, // Interval for sending heartbeat
             syncCleanupInterval: null, // Interval for cleaning up stale tabs
-            schedulerWorker: null,
-            schedulerConfig: {
-                tickMs: 20,
-                lookaheadMs: 150
-            },
-            schedulerEpochPerfMs: 0,
-            pendingUiFrame: false
         };
 
         // QWERTY keyboard to note mapping (Schism Tracker style)
@@ -1195,6 +1185,7 @@
             const select = document.getElementById('midiDeviceSelect');
             if (!select || !state.midiManager) return;
             
+            if (state.isPlaying) stopPlaybackInternal();
             const deviceIndex = parseInt(select.value);
             if (isNaN(deviceIndex)) {
                 // No device selected
@@ -1237,6 +1228,7 @@
             state.midiManager.midiOutput.send(message);
         }
 
+        const playbackChannels = new Set();
         function sendMIDINote(trackIndex, note, velocity, on = true, timestampMs = null) {
             if (!state.midiManager || !state.midiManager.midiOutput) return;
             
@@ -1245,6 +1237,7 @@
                 ? Math.min(state.trackMidiChannels[trackIndex], 15)
                 : Math.min(trackIndex, 15);
             const status = on ? 0x90 : 0x80;
+            if (on && state.isPlaying) playbackChannels.add(midiChannel);
             sendMIDIMessage([status + midiChannel, note, velocity], timestampMs);
         }
 
@@ -1366,9 +1359,9 @@
         function sendMIDIClock(eventTimeMs = null) {
             if (!state.midiManager || !state.midiManager.midiOutput) return;
             
-            const now = eventTimeMs || performance.now();
+            const now = eventTimeMs;
             
-            // Calculate BPM from actual MIDI clock timing
+            // Calculate BPM from scheduled MIDI clock timing
             if (state.lastMidiClockTime > 0) {
                 const interval = now - state.lastMidiClockTime;
                 if (interval > 0 && interval < 1000) { // Sanity check: interval should be reasonable
@@ -1441,9 +1434,10 @@
                                         }
                                     }
                                     
-                                // Retrigger the note (send note off, then note on)
-                                sendMIDINote(ch, retrig.note, 0, false, eventTimeMs);
-                                sendMIDINote(ch, retrig.note, Math.max(0, Math.min(127, velocity)), true, eventTimeMs);
+                                    // Retrigger the note (send note off, then note on)
+                                    sendMIDINote(ch, retrig.note, 0, false, eventTimeMs);
+                                    sendMIDINote(ch, retrig.note, Math.max(0, Math.min(127, velocity)), true, eventTimeMs);
+                                }
                             }
                         }
                         
@@ -2761,9 +2755,7 @@
                 }
                 
                 // Check if cell is playing
-                // Highlight the step shown in the "Step:" display (currentStep after increment)
-                // When display shows "Step: 03", highlight row 03
-                if (state.isPlaying && row === state.currentStep) {
+                if (state.isPlaying && row === state.playingRow) {
                     cell.classList.add('playing');
                 } else {
                     cell.classList.remove('playing');
@@ -2902,64 +2894,22 @@
             savePatternsToStorage();
         }
 
-        function ensureSchedulerWorker() {
-            if (state.schedulerWorker) return state.schedulerWorker;
-
-            state.schedulerWorker = new Worker('../sequencer-worker.js');
-            state.schedulerWorker.onmessage = (event) => {
-                const data = event.data || {};
-                if (!state.isPlaying || data.type !== 'schedule' || !Array.isArray(data.events)) {
-                    return;
-                }
-
-                for (const scheduledEvent of data.events) {
-                    if (scheduledEvent.kind === 'clock') {
-                        sendMIDIClock(scheduledEvent.timeMs);
-                    } else if (scheduledEvent.kind === 'step') {
-                        playStep(scheduledEvent.timeMs);
-                    }
-                }
-            };
-
-            return state.schedulerWorker;
-        }
-
-        function startLookaheadScheduler(startTimeMs) {
-            const worker = ensureSchedulerWorker();
-            if (!worker) return;
-
-            worker.postMessage({
-                type: 'start',
-                bpm: state.bpm,
-                startTimeMs,
-                tickMs: state.schedulerConfig.tickMs,
-                lookaheadMs: state.schedulerConfig.lookaheadMs
-            });
-        }
-
-        function stopLookaheadScheduler() {
-            if (!state.schedulerWorker) return;
-            state.schedulerWorker.postMessage({ type: 'stop' });
-        }
-
-        function updateSchedulerBpm() {
-            if (!state.schedulerWorker) return;
-            state.schedulerWorker.postMessage({ type: 'setBpm', bpm: state.bpm });
-        }
-
-        function queueUiPlayheadUpdate() {
-            if (state.pendingUiFrame) return;
-            state.pendingUiFrame = true;
-            requestAnimationFrame(() => {
-                state.pendingUiFrame = false;
-                updateActiveCell();
-                document.getElementById('currentStep').textContent = state.currentStep;
-                const bpmDisplay = document.getElementById('bpmDisplay');
-                if (bpmDisplay) {
-                    bpmDisplay.textContent = state.bpm;
-                }
-            });
-        }
+        const scheduler = new MidiScheduler(
+            () => state.bpm,
+            time => {
+                const row = state.currentStep;
+                playStep(time);
+                return row;
+            },
+            sendMIDIClock,
+            row => {
+                state.playingRow = row;
+                document.querySelectorAll('td.cell.playing').forEach(cell => cell.classList.remove('playing'));
+                document.querySelectorAll(`td.cell[data-row="${row}"]`).forEach(cell => cell.classList.add('playing'));
+                document.getElementById('currentStep').textContent = row;
+                document.getElementById('bpmDisplay').textContent = state.bpm;
+            }
+        );
 
         function playStep(eventTimeMs = null) {
             const pattern = state.patterns[state.currentPattern];
@@ -3087,6 +3037,7 @@
                 }
             }
 
+            const previousPattern = state.currentPattern;
             // Advance step
             state.currentStep++;
             const currentPatternLength = getCurrentPatternLength();
@@ -3104,7 +3055,7 @@
                         if (pattern && pattern.length) {
                             document.getElementById('patternLengthInput').value = pattern.length;
                         }
-                        renderPattern();
+                        if (state.currentPattern !== previousPattern) renderPattern();
                         updatePatternOrder(); // Update colors
                         updatePatternQuickSwitch(); // Update colors
                         console.log(`Switched to queued pattern ${state.currentPattern}`);
@@ -3142,7 +3093,7 @@
                         if (pattern && pattern.length) {
                             document.getElementById('patternLengthInput').value = pattern.length;
                         }
-                        renderPattern();
+                        if (state.currentPattern !== previousPattern) renderPattern();
                         updatePatternOrder(); // Update colors
                         updatePatternQuickSwitch(); // Update colors
                     } else {
@@ -3182,13 +3133,12 @@
                         if (pattern && pattern.length) {
                             document.getElementById('patternLengthInput').value = pattern.length;
                         }
-                        renderPattern();
+                        if (state.currentPattern !== previousPattern) renderPattern();
                         updatePatternOrder();
                     }
                 }
             }
 
-            queueUiPlayheadUpdate();
         }
 
         // Handle effect commands
@@ -3257,10 +3207,6 @@
                         localStorage.setItem('tracker3_bpm', bpm.toString());
                     } catch (error) {
                         console.error('Error saving BPM to localStorage:', error);
-                    }
-                    // If playing, restart timing with new BPM
-                    if (state.isPlaying) {
-                        updateSchedulerBpm();
                     }
                 }
             };
@@ -3367,37 +3313,24 @@
             updateActiveCell();
             document.getElementById('currentStep').textContent = state.currentStep;
             
-            const now = performance.now();
-            state.lastTickTime = now;
-            state.lastMidiClockTime = now;
+            state.playingRow = 0;
+            state.lastMidiClockTime = 0;
             state.midiClockCounter = 0;
-            state.scheduledMidiClockTime = 0;
-            state.scheduledStepTime = 0;
-            state.pendingUiFrame = false;
-            state.schedulerEpochPerfMs = now;
-            
-            // If syncing as slave, use sync start time
-            if (state.syncMode === 'slave' && state.syncStartTime > 0) {
-                // Adjust timing to match master
-                const syncOffset = now - state.syncStartTime;
-                state.schedulerEpochPerfMs = now - (syncOffset % (60000.0 / state.bpm / 4.0));
-            }
-            
-            // Send MIDI Start message
-            sendMIDIStart();
-            
+            const now = performance.now();
+            const startMs = state.syncMode === 'slave' && state.syncStartTime > 0
+                ? Math.max(now, state.syncStartTime - performance.timeOrigin)
+                : now + (state.syncMode === 'master' ? 45 : 10);
+            sendMIDIStart(startMs);
             document.getElementById('playBtn').classList.add('active');
-            
-            // Start lookahead scheduler
-            startLookaheadScheduler(state.schedulerEpochPerfMs);
-            
+            scheduler.start(startMs);
+
             // Broadcast to other tabs if master
             if (!skipSync && state.syncMode === 'master' && state.syncChannel) {
-                state.syncStartTime = now;
+                state.syncStartTime = performance.timeOrigin + startMs;
                 state.syncChannel.postMessage({
                     type: 'play',
                     tabId: state.tabId,
-                    timestamp: now,
+                    timestamp: state.syncStartTime,
                     bpm: state.bpm
                 });
             }
@@ -3408,28 +3341,16 @@
             state.currentStep = 0;
             document.getElementById('playBtn').classList.remove('active');
             
-            // Clear timers
-            if (state.midiClockTimer) {
-                clearTimeout(state.midiClockTimer);
-                state.midiClockTimer = null;
-            }
-            if (state.stepTimer) {
-                clearTimeout(state.stepTimer);
-                state.stepTimer = null;
-            }
-            
-            // Reset scheduled times
-            state.scheduledMidiClockTime = 0;
-            state.scheduledStepTime = 0;
-            state.schedulerEpochPerfMs = 0;
+            scheduler.stop();
+            state.playingRow = 0;
+            // A queued note-off can be cancelled along with its replacement note.
+            // Silence channels used by playback even if activeNotes has advanced.
+            const output = state.midiManager?.midiOutput;
+            output?.clear?.();
             state.lastMidiClockTime = 0;
             state.midiClockIntervals = [];
             state.estimatedBpm = 0;
-            state.pendingUiFrame = false;
 
-            // Stop lookahead scheduler
-            stopLookaheadScheduler();
-            
             // Update estimated BPM display
             const estimatedBpmDisplay = document.getElementById('estimatedBpm');
             if (estimatedBpmDisplay) {
@@ -3439,6 +3360,11 @@
             // Send MIDI Stop message
             sendMIDIStop();
             
+            for (const channel of playbackChannels) {
+                output?.send([0xB0 + channel, 123, 0]);
+            }
+            playbackChannels.clear();
+
             // Stop all active notes
             state.activeNotes.forEach((activeNote, key) => {
                 sendMIDINote(activeNote.track, activeNote.note, 0, false);
@@ -4574,10 +4500,6 @@
         document.getElementById('bpmInput').addEventListener('input', (e) => {
             const newBpm = parseInt(e.target.value) || 125;
             state.bpm = newBpm;
-            if (state.isPlaying) {
-                updateSchedulerBpm();
-            }
-            
             // Save BPM to localStorage
             try {
                 localStorage.setItem('tracker3_bpm', newBpm.toString());
