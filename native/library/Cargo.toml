@@ -1,0 +1,19 @@
+[package]
+name = "chasm-library"
+version = "0.5.0"
+edition = "2024"
+
+[dependencies]
+anyhow.workspace = true
+engine.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+symphonia = { version = "0.5", default-features = false, features = ["wav", "pcm", "ogg", "vorbis", "flac", "mp3"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "system-proxy"] }
+tokio = { version = "1", features = ["rt", "time", "net"] }
+sha2 = "0.10"
+dirs = "6"
+tempfile = "3"
+
+[dev-dependencies]
+hound = "3"

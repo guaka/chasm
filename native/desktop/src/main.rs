@@ -1,0 +1,591 @@
+use eframe::egui::{self, *};
+use engine::*;
+use std::{path::PathBuf, sync::mpsc, time::Duration};
+mod editor;
+mod panels;
+mod samples;
+use editor::Cursor;
+use samples::Browser;
+
+const LIME: Color32 = Color32::from_rgb(194, 242, 104);
+const AQUA: Color32 = Color32::from_rgb(101, 214, 209);
+const PEACH: Color32 = Color32::from_rgb(255, 161, 116);
+const MUTED: Color32 = Color32::from_rgb(147, 159, 178);
+const INK: Color32 = Color32::from_rgb(15, 18, 24);
+const PANEL: Color32 = Color32::from_rgb(24, 28, 36);
+fn accent(ui: &mut Ui, label: &str) -> bool {
+    ui.add(Button::new(RichText::new(label).color(INK).strong()).fill(LIME))
+        .clicked()
+}
+fn label(ui: &mut Ui, text: impl Into<String>) {
+    ui.label(RichText::new(text).size(11.).color(MUTED));
+}
+fn panel() -> Frame {
+    Frame::new().fill(PANEL).inner_margin(12)
+}
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: ViewportBuilder::default()
+            .with_inner_size([1280., 800.])
+            .with_min_inner_size([950., 630.]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Chasm Native",
+        options,
+        Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))),
+    )
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum View {
+    Pattern,
+    Mixer,
+    Samples,
+    Order,
+    Help,
+}
+
+enum Completed {
+    Loaded(Song, PathBuf, u64),
+    Saved(PathBuf, u64),
+    Exported(PathBuf),
+    Found(Vec<library::Item>),
+    Fetched(Box<(library::Item, Sample)>),
+}
+struct App {
+    song: Song,
+    player: audio::Player,
+    view: View,
+    pattern: usize,
+    instrument: usize,
+    cursor: Cursor,
+    undo: Vec<Song>,
+    clip: Vec<Vec<Cell>>,
+    octave: u8,
+    step: usize,
+    follow: bool,
+    song_mode: bool,
+    status: String,
+    devices: Vec<String>,
+    browser: Browser,
+    job: Option<mpsc::Receiver<anyhow::Result<Completed>>>,
+    path: Option<PathBuf>,
+    revision: u64,
+    dirty: bool,
+    confirm: Option<&'static str>,
+    allow_close: bool,
+}
+impl App {
+    fn new(ctx: &Context) -> Self {
+        let mut style = (*ctx.style()).clone();
+        let mut v = Visuals::dark();
+        v.panel_fill = INK;
+        v.window_fill = PANEL;
+        v.extreme_bg_color = INK;
+        v.widgets.inactive.bg_fill = Color32::from_rgb(44, 51, 63);
+        v.widgets.inactive.weak_bg_fill = v.widgets.inactive.bg_fill;
+        v.widgets.hovered.bg_fill = Color32::from_rgb(62, 74, 89);
+        v.selection.bg_fill = Color32::from_rgb(53, 78, 66);
+        v.selection.stroke = Stroke::new(1.0_f32, LIME);
+        v.override_text_color = Some(Color32::from_rgb(221, 227, 234));
+        style.visuals = v;
+        style.spacing.item_spacing = vec2(7., 6.);
+        style.spacing.button_padding = vec2(9., 5.);
+        for (k, font) in &mut style.text_styles {
+            if *k != TextStyle::Heading {
+                *font = FontId::monospace(13.);
+            }
+        }
+        ctx.set_style(style);
+        let song = Song::default();
+        let player = audio::Player::new(song.clone());
+        Self {
+            song,
+            player,
+            view: View::Pattern,
+            pattern: 0,
+            instrument: 0,
+            cursor: Cursor::default(),
+            undo: vec![],
+            clip: vec![],
+            octave: 3,
+            step: 1,
+            follow: true,
+            song_mode: false,
+            status: "Demo  /  Glass Circuit".into(),
+            devices: midi::devices(),
+            browser: Browser::default(),
+            job: None,
+            path: None,
+            revision: 0,
+            dirty: false,
+            confirm: None,
+            allow_close: false,
+        }
+    }
+    fn change(&mut self) {
+        self.dirty = true;
+        self.revision += 1;
+        self.player.update(self.song.clone());
+    }
+    fn remember(&mut self) {
+        let cells = self
+            .song
+            .patterns
+            .iter()
+            .map(|p| p.rows.len() * self.song.tracks.len())
+            .sum::<usize>();
+        let cap = (2_000_000 / cells).clamp(2, 48);
+        while self.undo.len() >= cap {
+            self.undo.remove(0);
+        }
+        self.undo.push(self.song.clone());
+    }
+    fn undo(&mut self) {
+        if let Some(song) = self.undo.pop() {
+            self.song = song;
+            self.pattern = self.pattern.min(self.song.patterns.len() - 1);
+            self.cursor = Cursor::default();
+            self.change();
+        }
+    }
+    fn play(&mut self) {
+        self.player.play((!self.song_mode).then_some(self.pattern));
+    }
+    fn job(
+        &mut self,
+        desc: &str,
+        work: impl FnOnce() -> anyhow::Result<Completed> + Send + 'static,
+    ) {
+        if self.job.is_some() {
+            return;
+        }
+        self.status = desc.to_string();
+        let (tx, rx) = mpsc::channel();
+        self.job = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(work());
+        });
+    }
+    fn poll(&mut self) {
+        self.player.poll();
+        if let Some(err) = midi::last_error() {
+            self.status = err;
+        }
+        let Some(rx) = &self.job else { return };
+        let result = match rx.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(_) => Err(anyhow::anyhow!("Worker stopped")),
+            Ok(r) => r,
+        };
+        self.job = None;
+        match result {
+            Err(e) => self.status = format!("{e:#}"),
+            Ok(Completed::Loaded(song, path, revision)) => {
+                if self.revision == revision {
+                    self.replace(song, Some(path));
+                } else {
+                    self.status =
+                        "Open cancelled because you edited the project during loading".into();
+                }
+            }
+            Ok(Completed::Saved(path, revision)) => {
+                self.dirty = self.revision != revision;
+                self.status = format!("Saved {}", path.display());
+                self.path = Some(path);
+            }
+            Ok(Completed::Exported(path)) => self.status = format!("Rendered {}", path.display()),
+            Ok(Completed::Found(items)) => {
+                self.status = format!("{} results from Openverse", items.len());
+                self.browser.results = items;
+            }
+            Ok(Completed::Fetched(pair)) => {
+                let (item, sample) = *pair;
+                self.status = format!("Preview  /  {}", item.title);
+                self.player.preview(sample.pcm.clone(), sample.rate);
+                self.browser.history.touch(&item);
+                if let Err(e) = self.browser.history.save() {
+                    self.status = e.to_string();
+                }
+                self.browser.selected = Some((item, sample));
+            }
+        }
+    }
+    fn replace(&mut self, song: Song, path: Option<PathBuf>) {
+        self.player.stop();
+        self.status = path.as_ref().map_or_else(
+            || "New project".into(),
+            |p| format!("Opened {}", p.display()),
+        );
+        self.song = song;
+        self.cursor = Cursor::default();
+        self.undo.clear();
+        self.clip.clear();
+        self.pattern = 0;
+        self.instrument = 0;
+        self.player.update(self.song.clone());
+        self.path = path;
+        self.dirty = false;
+        self.view = View::Pattern;
+    }
+    fn file(&mut self, action: &'static str) {
+        if self.job.is_some() {
+            self.status = "Wait for the current operation to finish".into();
+            return;
+        }
+        if matches!(action, "New" | "Open" | "Close") && self.dirty {
+            self.confirm = Some(action);
+            return;
+        }
+        self.run_action(action);
+    }
+    fn run_action(&mut self, action: &str) {
+        let dialog = rfd::FileDialog::new();
+        match action {
+            "New" => self.replace(Song::blank(), None),
+            "Close" => self.allow_close = true,
+            "Open" => {
+                if let Some(path) = dialog.add_filter("Chasm", &["json"]).pick_file() {
+                    let revision = self.revision;
+                    self.job("Opening project", move || {
+                        Ok(Completed::Loaded(library::load(&path)?, path, revision))
+                    });
+                }
+            }
+            "Save" => {
+                if let Some(path) = dialog
+                    .add_filter("Chasm", &["json"])
+                    .set_file_name("song.json")
+                    .save_file()
+                {
+                    let song = self.song.clone();
+                    let rev = self.revision;
+                    self.job("Saving project", move || {
+                        library::save(&path, &song)?;
+                        Ok(Completed::Saved(path, rev))
+                    });
+                }
+            }
+            "WAV" => {
+                if let Some(path) = dialog
+                    .add_filter("WAV", &["wav"])
+                    .set_file_name("mix.wav")
+                    .save_file()
+                {
+                    let song = self.song.clone();
+                    self.job("Rendering song", move || {
+                        audio::export(&song, &path)?;
+                        Ok(Completed::Exported(path))
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    fn header(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            let (logo, _) = ui.allocate_exact_size(vec2(32., 26.), Sense::hover());
+            for (i, h) in [8., 17., 25., 13., 20., 8.].iter().enumerate() {
+                let c = logo.left_center() + vec2(3. + i as f32 * 5., 0.);
+                ui.painter()
+                    .rect_filled(Rect::from_center_size(c, vec2(3., *h)), 1., LIME);
+            }
+            ui.label(
+                RichText::new("CHASM")
+                    .size(21.)
+                    .strong()
+                    .color(Color32::WHITE),
+            );
+            ui.separator();
+            if self.player.position().is_some() {
+                if ui.button("■ Stop").clicked() {
+                    self.player.stop();
+                }
+            } else if accent(ui, "▶ Play") {
+                self.play();
+            }
+            let mode = self.song_mode;
+            ui.selectable_value(&mut self.song_mode, false, "Pattern");
+            ui.selectable_value(&mut self.song_mode, true, "Song");
+            if mode != self.song_mode && self.player.position().is_some() {
+                self.play();
+            }
+            ui.separator();
+            label(ui, "BPM");
+            let mut changed = ui
+                .add(
+                    DragValue::new(&mut self.song.bpm)
+                        .range(32.0..=255.)
+                        .speed(0.25),
+                )
+                .changed();
+            label(ui, "TICKS");
+            changed |= ui
+                .add(DragValue::new(&mut self.song.ticks).range(1..=24))
+                .changed();
+            if changed {
+                self.change();
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                for action in ["WAV", "Save", "Open", "New"] {
+                    if ui.button(action).clicked() {
+                        self.file(action);
+                    }
+                }
+                let title = self
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Untitled");
+                if ui.available_width() > 100. {
+                    label(
+                        ui,
+                        format!(
+                            "{}{}",
+                            title.chars().take(17).collect::<String>(),
+                            if self.dirty { " *" } else { "" }
+                        ),
+                    );
+                }
+            });
+        });
+        ui.add_space(4.);
+        ui.horizontal(|ui| {
+            for (name, view) in [
+                ("F2  Editor", View::Pattern),
+                ("F3  Mixer", View::Mixer),
+                ("F4  Samples", View::Samples),
+                ("F6  Order", View::Order),
+                ("F1  Keys", View::Help),
+            ] {
+                let text = RichText::new(name).color(if self.view == view { LIME } else { MUTED });
+                ui.selectable_value(&mut self.view, view, text);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let meter = self.player.meter().clamp(0., 1.);
+                let (rect, _) = ui.allocate_exact_size(vec2(105., 12.), Sense::hover());
+                for i in 0..21 {
+                    let c = if i as f32 >= meter * 21. {
+                        Color32::from_gray(55)
+                    } else if i >= 18 {
+                        PEACH
+                    } else {
+                        LIME
+                    };
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(rect.min + vec2(i as f32 * 5., 0.), vec2(3., 12.)),
+                        0.,
+                        c,
+                    );
+                }
+                label(ui, "OUT");
+                if let Some((p, r)) = self.player.position() {
+                    ui.colored_label(AQUA, format!("PAT {p:02X}   ROW {r:02X}"));
+                } else {
+                    label(ui, "STOPPED");
+                }
+            });
+        });
+    }
+}
+impl eframe::App for App {
+    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        self.draw(ctx);
+    }
+}
+impl App {
+    fn draw(&mut self, ctx: &Context) {
+        self.poll();
+        ctx.request_repaint_after(Duration::from_millis(if self.player.position().is_some() {
+            16
+        } else {
+            70
+        }));
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.allow_close
+            && (self.dirty || self.job.is_some())
+        {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.file("Close");
+        }
+        if self.allow_close {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+        let track_tab = self.view == View::Pattern
+            && self.confirm.is_none()
+            && !ctx.wants_keyboard_input()
+            && ctx.input(|i| i.key_pressed(Key::Tab));
+        if let Some(action) = self.confirm {
+            egui::Modal::new(Id::new("confirm")).show(ctx, |ui| {
+                ui.heading("Discard unsaved changes?");
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        self.confirm = None;
+                    }
+                    if ui
+                        .button(format!("Discard and {}", action.to_lowercase()))
+                        .clicked()
+                    {
+                        self.confirm = None;
+                        self.run_action(action);
+                    }
+                });
+            });
+        } else if !ctx.wants_keyboard_input() {
+            self.keys(ctx);
+        }
+        TopBottomPanel::top("transport")
+            .exact_height(88.)
+            .frame(panel())
+            .show(ctx, |ui| self.header(ui));
+        TopBottomPanel::bottom("status")
+            .frame(panel())
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if self.job.is_some() {
+                        ui.spinner();
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        label(
+                            ui,
+                            format!(
+                                "{}  /  {} stream errors",
+                                self.player.status,
+                                self.player.xruns()
+                            ),
+                        );
+                        ui.add(Label::new(RichText::new(&self.status).color(AQUA)).truncate())
+                            .on_hover_text(&self.status);
+                    });
+                });
+            });
+        if matches!(self.view, View::Pattern | View::Samples) {
+            SidePanel::right("instrument")
+                .default_width(287.)
+                .min_width(262.)
+                .max_width(410.)
+                .frame(panel())
+                .show(ctx, |ui| {
+                    ScrollArea::vertical().show(ui, |ui| self.inspector(ui))
+                });
+        }
+        CentralPanel::default()
+            .frame(Frame::new().fill(INK).inner_margin(12))
+            .show(ctx, |ui| match self.view {
+                View::Pattern => self.grid(ui),
+                View::Mixer => self.mixer(ui),
+                View::Samples => self.samples(ui),
+                View::Order => self.order(ui),
+                View::Help => panels::help(ui),
+            });
+        // The tracker uses Tab to change tracks. egui also tries to focus a toolbar button.
+        if track_tab {
+            ctx.memory_mut(|m| m.stop_text_input());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn draw(ctx: &Context, app: &mut App, events: Vec<Event>) {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100., 680.))),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.draw(ctx));
+    }
+    fn key(k: Key) -> Event {
+        Event::Key {
+            key: k,
+            physical_key: Some(k),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    #[ignore = "Uses CoreAudio and Openverse. Plays a quiet demo."]
+    fn live_editor() -> anyhow::Result<()> {
+        let ctx = Context::default();
+        let mut app = App::new(&ctx);
+        app.song.master = 0.05;
+        app.change();
+        app.follow = false;
+        app.play();
+        let (tx, rx) = mpsc::channel();
+        app.job("Testing Openverse", move || {
+            let items = library::search("hat", 1, 5)?;
+            let sample =
+                library::fetch(items.first().ok_or_else(|| anyhow::anyhow!("No sounds"))?)?;
+            tx.send(sample)?;
+            Ok(Completed::Found(items))
+        });
+        let mut peak = 0f32;
+        let start = std::time::Instant::now();
+        let mut frames = 0;
+        while frames < 120 || app.job.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(65), "Network timeout");
+            let mut events = vec![
+                Event::PointerMoved(pos2(300., 400.)),
+                Event::MouseWheel {
+                    unit: MouseWheelUnit::Point,
+                    delta: vec2(0., if frames % 20 < 10 { -40. } else { 40. }),
+                    modifiers: Modifiers::NONE,
+                },
+            ];
+            if frames < 100 && frames % 5 == 1 {
+                events.push(key(Key::Z));
+                let mut release = key(Key::Z);
+                if let Event::Key { pressed, .. } = &mut release {
+                    *pressed = false;
+                }
+                events.push(release);
+            }
+            draw(&ctx, &mut app, events);
+            peak = peak.max(app.player.meter());
+            std::thread::sleep(Duration::from_millis(12));
+            frames += 1;
+        }
+        app.player.stop();
+        eprintln!(
+            "{frames} frames, {} edits, {}, peak {peak}, {} stream errors, {}",
+            app.revision - 1,
+            app.player.status,
+            app.player.xruns(),
+            app.status
+        );
+        assert!(rx.try_recv()?.pcm.len() > 100);
+        assert_eq!(app.revision, 21);
+        assert_eq!(app.player.xruns(), 0);
+        assert!(peak > 0.);
+        draw(&ctx, &mut app, vec![key(Key::Tab)]);
+        draw(&ctx, &mut app, vec![key(Key::Semicolon)]);
+        assert_eq!(app.song.patterns[0].rows[20][1].note, Some(OFF));
+        draw(&ctx, &mut app, vec![key(Key::ArrowUp), Event::Copy]);
+        draw(
+            &ctx,
+            &mut app,
+            vec![key(Key::ArrowDown), Event::Paste("".into())],
+        );
+        assert_eq!(app.song.patterns[0].rows[21][1].note, Some(OFF));
+        app.undo();
+        assert_eq!(app.song.patterns[0].rows[21][1].note, None);
+        for view in [
+            View::Mixer,
+            View::Order,
+            View::Samples,
+            View::Help,
+            View::Pattern,
+        ] {
+            app.view = view;
+            draw(&ctx, &mut app, vec![]);
+        }
+        Ok(())
+    }
+}

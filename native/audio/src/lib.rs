@@ -1,0 +1,516 @@
+//! CPAL playback and offline mixdown use the same sample-by-sample DSP graph.
+mod mixer;
+mod voice;
+use anyhow::{Context, Result, ensure};
+use cpal::{
+    FromSample, SampleFormat, SizedSample,
+    traits::{DeviceTrait, HostTrait, StreamTrait},
+};
+use engine::{Cell, Song, Transport};
+use mixer::Mixer;
+use rtrb::{Consumer, Producer, RingBuffer};
+use std::{
+    collections::VecDeque,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use voice::Voice;
+
+enum Command {
+    Snapshot(Box<Song>),
+    Play(Option<usize>),
+    Stop,
+    Preview(Arc<[f32]>, u32),
+    Note(usize, u8),
+}
+
+#[derive(Default)]
+struct Metrics {
+    position: AtomicUsize,
+    peak: AtomicU32,
+    errors: AtomicUsize,
+}
+
+struct Runtime {
+    commands: Consumer<Command>,
+    retired: Producer<Command>,
+    metrics: Arc<Metrics>,
+    song: Box<Song>,
+    mixer: Mixer,
+    midi: midi::Sink,
+    rate: u32,
+    transport: Option<Transport>,
+    preview: Arc<[f32]>,
+    cursor: f64,
+    increment: f64,
+    audition: Voice,
+    gate: u32,
+}
+
+impl Runtime {
+    fn new(song: Song, rate: u32) -> (Self, Player) {
+        let (tx, commands) = RingBuffer::new(32);
+        let (retired, rx) = RingBuffer::new(32);
+        let metrics = Arc::new(Metrics::default());
+        let mut midi = midi::Sink::new();
+        midi.update(&song);
+        (
+            Self {
+                commands,
+                retired,
+                metrics: metrics.clone(),
+                mixer: Mixer::new(&song, rate),
+                song: Box::new(song),
+                midi,
+                rate,
+                transport: None,
+                preview: Arc::default(),
+                cursor: 0.,
+                increment: 1.,
+                audition: Voice::new(rate),
+                gate: 0,
+            },
+            Player {
+                tx,
+                rx,
+                metrics,
+                pending: VecDeque::new(),
+                stream: None,
+                status: String::new(),
+            },
+        )
+    }
+
+    fn begin(&mut self, lead: Duration) {
+        self.midi.begin_block(lead, self.rate);
+        // Return ownership of both old songs and previews to the UI for
+        // destruction. Reserve space *before* taking the corresponding command.
+        for _ in 0..self.retired.slots() {
+            let Ok(mut cmd) = self.commands.pop() else {
+                break;
+            };
+            match &mut cmd {
+                Command::Snapshot(song) => {
+                    std::mem::swap(song, &mut self.song);
+                    self.mixer.update(&self.song);
+                    self.midi.update(&self.song);
+                }
+                Command::Play(pattern) => {
+                    if self.transport.is_some() {
+                        self.midi.stop();
+                    }
+                    self.mixer.reset();
+                    self.transport = Some(Transport::new(*pattern));
+                }
+                Command::Stop => {
+                    self.transport = None;
+                    self.metrics.position.store(0, Relaxed);
+                    self.midi.stop();
+                    self.audition.instrument = None;
+                    self.cursor = self.preview.len() as f64;
+                }
+                Command::Preview(pcm, sr) => {
+                    std::mem::swap(&mut self.preview, pcm);
+                    self.increment = *sr as f64 / self.rate as f64;
+                    self.cursor = 0.;
+                    self.audition.instrument = None;
+                }
+                Command::Note(instrument, note) => {
+                    if let Some(inst) = self.song.instruments.get(*instrument) {
+                        self.midi.audition(inst, *note);
+                        self.audition.start(
+                            Cell {
+                                note: Some(*note),
+                                instrument: *instrument,
+                                ..Cell::default()
+                            },
+                            inst,
+                        );
+                        self.gate = self.rate / 3;
+                    }
+                }
+            }
+            // Only this thread can consume the reserved slot.
+            assert!(self.retired.push(cmd).is_ok());
+        }
+    }
+
+    fn advance(&mut self, frame: usize) {
+        if self.gate > 0 {
+            self.gate -= 1;
+            if self.gate == 0 {
+                self.audition.off();
+                self.midi.end_audition(frame);
+            }
+        }
+        if let Some(tick) = self
+            .transport
+            .as_mut()
+            .and_then(|t| t.advance(&self.song, self.rate))
+        {
+            self.midi.tick(frame, &self.song, tick);
+            if tick.tick == 0 {
+                self.metrics
+                    .position
+                    .store(1 + tick.pattern * 256 + tick.row, Relaxed);
+                self.mixer
+                    .row(&self.song, &self.song.patterns[tick.pattern].rows[tick.row]);
+            }
+        }
+    }
+
+    fn fill<T: SizedSample + FromSample<f32>>(
+        &mut self,
+        buffer: &mut [T],
+        channels: usize,
+        lead: Duration,
+    ) {
+        self.begin(lead);
+        let mut peak = 0f32;
+        for (frame, out) in buffer.chunks_exact_mut(channels).enumerate() {
+            self.advance(frame);
+            let mut monitor = 0.;
+            if let Some(value) = self.preview.get(self.cursor as usize) {
+                monitor += *value * 0.68;
+                self.cursor += self.increment;
+            }
+            monitor += 0.6 * self.audition.render(&self.song.instruments);
+            let mix = if self.transport.is_some() {
+                self.mixer.render(&self.song)
+            } else {
+                [0.; 2]
+            };
+            let [l, r] = mix.map(|v| (v + monitor).clamp(-0.99, 0.99));
+            peak = peak.max(l.abs()).max(r.abs());
+            out[0] = T::from_sample(if channels == 1 { (l + r) * 0.5 } else { l });
+            if channels > 1 {
+                out[1] = T::from_sample(r);
+            }
+            if channels > 2 {
+                out[2..].fill(T::from_sample(0.));
+            }
+        }
+        self.metrics.peak.store(peak.to_bits(), Relaxed);
+    }
+
+    fn fallback(mut self) {
+        // Keep a few ms of lead for timestamped output, with bounded catch-up
+        // after sleep. Wall time alone drives this path, never UI frame rate.
+        let step = Duration::from_millis(2);
+        let mut next = Instant::now();
+        while !self.commands.is_abandoned() {
+            thread::sleep(next.saturating_duration_since(Instant::now()));
+            let now = Instant::now();
+            if now.duration_since(next) > step {
+                next = now;
+            }
+            next += step;
+            self.begin(next.saturating_duration_since(now));
+            for frame in 0..96 {
+                self.advance(frame);
+            }
+        }
+        self.midi.stop();
+    }
+}
+
+pub struct Player {
+    pub status: String,
+    stream: Option<cpal::Stream>,
+    metrics: Arc<Metrics>,
+    tx: Producer<Command>,
+    rx: Consumer<Command>,
+    pending: VecDeque<Command>,
+}
+
+impl Player {
+    pub fn new(song: Song) -> Self {
+        match Self::open(song.clone()) {
+            Ok(p) => p,
+            Err(e) => {
+                let (rt, mut p) = Runtime::new(song, 48000);
+                p.status = format!("MIDI only • {e}");
+                thread::spawn(move || rt.fallback());
+                p
+            }
+        }
+    }
+
+    fn open(song: Song) -> Result<Self> {
+        let device = cpal::default_host()
+            .default_output_device()
+            .context("No output device")?;
+        let config = device.default_output_config()?;
+        match config.sample_format() {
+            SampleFormat::F32 => Self::build::<f32>(song, device, config.into()),
+            SampleFormat::I16 => Self::build::<i16>(song, device, config.into()),
+            SampleFormat::U16 => Self::build::<u16>(song, device, config.into()),
+            SampleFormat::I32 => Self::build::<i32>(song, device, config.into()),
+            format => anyhow::bail!("Unsupported audio format {format}"),
+        }
+    }
+    fn build<T: SizedSample + FromSample<f32>>(
+        song: Song,
+        device: cpal::Device,
+        config: cpal::StreamConfig,
+    ) -> Result<Self> {
+        let channels = config.channels as usize;
+        let (mut rt, mut player) = Runtime::new(song, config.sample_rate);
+        let metrics = player.metrics.clone();
+        // A fresh "now + buffer length" every callback transfers wakeup jitter
+        // to MIDI. Map CPAL's playback timeline into monotonic time once, then
+        // track changes in its timestamps, re-anchoring after interruptions.
+        let mut origin: Option<(cpal::StreamInstant, Instant)> = None;
+        let stream = device.build_output_stream(
+            &config,
+            move |buf: &mut [T], info| {
+                let t = info.timestamp();
+                let now = Instant::now();
+                let nominal = t.playback.duration_since(&t.callback).unwrap_or_default();
+                let deadline = origin
+                    .and_then(|(first, local)| {
+                        local.checked_add(t.playback.duration_since(&first)?)
+                    })
+                    .filter(|&instant| {
+                        instant.saturating_duration_since(now)
+                            <= nominal + Duration::from_millis(10)
+                            && now.saturating_duration_since(instant) < Duration::from_millis(10)
+                    })
+                    .unwrap_or_else(|| {
+                        origin = Some((t.callback, now));
+                        now + nominal
+                    });
+                let lead = deadline.saturating_duration_since(now);
+                rt.fill(buf, channels, lead);
+            },
+            move |_| {
+                metrics.errors.fetch_add(1, Relaxed);
+            },
+            None,
+        )?;
+        stream.play()?;
+        player.stream = Some(stream);
+        player.status = format!("{} Hz • {} ch", config.sample_rate, channels);
+        Ok(player)
+    }
+
+    pub fn poll(&mut self) {
+        while self.rx.pop().is_ok() {}
+        while !self.tx.is_full() {
+            let Some(cmd) = self.pending.pop_front() else {
+                break;
+            };
+            let _ = self.tx.push(cmd);
+        }
+    }
+
+    fn send(&mut self, cmd: Command) {
+        if matches!(cmd, Command::Snapshot(_))
+            && matches!(self.pending.back(), Some(Command::Snapshot(_)))
+        {
+            self.pending.pop_back();
+        }
+        self.pending.push_back(cmd);
+        self.poll();
+    }
+
+    pub fn play(&mut self, pattern: Option<usize>) {
+        self.send(Command::Play(pattern))
+    }
+    pub fn stop(&mut self) {
+        self.send(Command::Stop)
+    }
+    pub fn update(&mut self, song: Song) {
+        self.send(Command::Snapshot(Box::new(song)))
+    }
+    pub fn preview(&mut self, pcm: Arc<[f32]>, sample_rate: u32) {
+        self.send(Command::Preview(pcm, sample_rate))
+    }
+    pub fn preview_note(&mut self, instrument: usize, note: u8) {
+        self.send(Command::Note(instrument, note))
+    }
+    pub fn position(&self) -> Option<(usize, usize)> {
+        self.metrics
+            .position
+            .load(Relaxed)
+            .checked_sub(1)
+            .map(|p| (p / 256, p % 256))
+    }
+    pub fn meter(&self) -> f32 {
+        f32::from_bits(self.metrics.peak.load(Relaxed))
+    }
+    pub fn xruns(&self) -> usize {
+        self.metrics.errors.load(Relaxed)
+    }
+}
+
+/// Render one traversal of the order list plus a two-second release/FX tail.
+pub fn export(song: &Song, path: &Path) -> Result<()> {
+    song.validate()?;
+    const RATE: u32 = 48000;
+    let frames = song
+        .order
+        .iter()
+        .map(|&i| song.patterns[i].rows.len())
+        .sum::<usize>() as f64
+        * song.ticks as f64
+        * 2.5
+        * RATE as f64
+        / song.bpm;
+    ensure!(
+        frames + 2. * (RATE as f64) < (u32::MAX as f64 - 128.) / 4.,
+        "Song exceeds stereo WAV size limit"
+    );
+    let mut wav = hound::WavWriter::create(
+        path,
+        hound::WavSpec {
+            channels: 2,
+            sample_rate: RATE,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )?;
+    let mut transport = Transport::new(None);
+    let mut mixer = Mixer::new(song, RATE);
+    let mut tail = None;
+    loop {
+        if let Some(left) = tail {
+            if left == 0 {
+                break;
+            }
+            tail = Some(left - 1);
+        } else if let Some(tick) = transport.advance(song, RATE) {
+            if tick.wrapped {
+                tail = Some(RATE * 2 - 1);
+                mixer.release();
+            } else if tick.tick == 0 {
+                mixer.row(song, &song.patterns[tick.pattern].rows[tick.row]);
+            }
+        }
+        for x in mixer.render(song) {
+            ensure!(x.is_finite() && x.abs() < 1., "Invalid audio sample");
+            wav.write_sample((x * 32767.).round() as i16)?;
+        }
+    }
+    wav.finalize()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine::{Instrument, Kind, Sample};
+
+    #[test]
+    fn sample_accurate_loop_reverse_and_release() {
+        let mut song = Song::blank();
+        song.bpm = 120.;
+        song.instruments[0] = Instrument {
+            sample: Some(Sample {
+                pcm: Arc::from([0.2, 0.4, 0.6, 0.8]),
+                rate: 48000,
+                ..Default::default()
+            }),
+            reverse: true,
+            looping: true,
+            start: 0.25,
+            end: 0.75,
+            release: 0.,
+            ..Instrument::preset(Kind::Sampler)
+        };
+        let rows = &mut song.patterns[0].rows;
+        rows[1][0].note = Some(60);
+        rows[2][0].note = Some(engine::OFF);
+        let (mut rt, mut player) = Runtime::new(song, 48000);
+        player.play(None);
+        let mut out = vec![0f32; 12004];
+        rt.fill(&mut out, 1, Duration::ZERO);
+        assert!(out[..6000].iter().all(|&x| x == 0.));
+        assert!(out[6000] > out[6001] && out[6001] > 0.);
+        assert_eq!(out[6000], out[6002]);
+        assert!(out[12001..].iter().all(|&x| x == 0.));
+        player.stop();
+        rt.fill(&mut out, 1, Duration::ZERO);
+        assert_eq!(player.position(), None);
+        assert!(out.iter().all(|&x| x == 0.));
+    }
+
+    #[test]
+    fn live_edits_and_previews_leave_clock_running() {
+        let mut song = Song::default();
+        let (mut rt, mut player) = Runtime::new(song.clone(), 48000);
+        let mut out = [0f32; 512];
+        player.play(Some(1));
+        for n in 0..400 {
+            song.tracks[0].mute = n % 3 == 0;
+            song.tracks[1].pan = n as f32 / 400.;
+            player.update(song.clone());
+            player.preview(Arc::from([0.2, 0.3]), 44100);
+            rt.fill(&mut out, 2, Duration::ZERO);
+            assert!(out.iter().all(|x| x.is_finite() && x.abs() < 1.));
+            assert_eq!(player.position(), Some((1, (n * 256 + 255) / 5760)));
+        }
+        player.poll();
+        assert!(player.pending.is_empty());
+    }
+
+    #[test]
+    fn wav_is_one_song_plus_tail_and_cannot_clip() {
+        let path =
+            std::env::temp_dir().join(format!("chasm-test-export-{}.wav", std::process::id()));
+        export(&Song::default(), &path).unwrap();
+        let mut reader = hound::WavReader::open(&path).unwrap();
+        assert_eq!(reader.spec().channels, 2);
+        assert_eq!(reader.spec().sample_rate, 48000);
+        assert_eq!(reader.duration(), 64 * 5760 + 96000);
+        let peak = reader
+            .samples::<i16>()
+            .map(|x| x.unwrap().unsigned_abs())
+            .max()
+            .unwrap();
+        assert!((1000..32000).contains(&peak));
+        drop(reader);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a real output and plays a quiet demo"]
+    fn device_smoke() {
+        let mut song = Song {
+            master: 0.07,
+            ..Song::default()
+        };
+        let mut player = Player::open(song.clone()).unwrap();
+        player.play(None);
+        let mut peak = 0f32;
+        for i in 0..100 {
+            song.tracks[0].pan = i as f32 / 100.;
+            song.instruments[3].cutoff = 320. + 12. * i as f32;
+            song.patterns[0].rows[i % 32][2].volume = 40 + (i % 40) as u8;
+            if i % 10 == 0 {
+                let tone: Vec<f32> = (0..4800)
+                    .map(|k| 0.02 * (k as f32 * std::f32::consts::TAU / 120.).sin())
+                    .collect();
+                player.preview(tone.into(), 48000);
+            }
+            player.update(song.clone());
+            std::thread::sleep(Duration::from_millis(12));
+            peak = peak.max(player.meter());
+        }
+        println!(
+            "{} position={:?} peak={peak} errors={}",
+            player.status,
+            player.position(),
+            player.xruns()
+        );
+        assert!(player.position().is_some_and(|(_, r)| r >= 8));
+        assert!(peak > 0.01);
+        assert_eq!(player.xruns(), 0);
+        player.stop();
+    }
+}

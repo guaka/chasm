@@ -1,0 +1,13 @@
+[package]
+name = "chasm-desktop"
+version = "0.5.0"
+edition = "2024"
+
+[dependencies]
+anyhow.workspace = true
+engine.workspace = true
+midi.workspace = true
+audio.workspace = true
+library.workspace = true
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+rfd = "0.16"

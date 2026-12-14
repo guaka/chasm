@@ -1,0 +1,88 @@
+# Chasm Native
+
+A keyboard-driven desktop tracker for internal audio and external MIDI. The Rust workspace runs independently of the web pages. It opens on **Glass Circuit**, a two-pattern demo that needs no samples, network connection or MIDI device.
+
+## Run on macOS
+
+Install Xcode Command Line Tools and Rust via rustup. Run from this directory so rustup selects the pinned 1.98.0 toolchain.
+
+```sh
+cargo run --locked --release -p chasm-desktop
+```
+
+For a standalone Apple Silicon app, build on an Apple Silicon Mac.
+
+```sh
+./bundle-macos.sh --release
+open "target/release/Chasm Native.app"
+```
+
+The script generates the icon from the repository favicon and uses a local ad-hoc signature. Distribution signing and notarization are separate steps. Other platforms have a midir backend and have not been tested.
+
+## Make a track
+
+1. Press **Space** to hear pattern 00. Select **Song** to hear the full order. F5 restarts and F8 stops playback and previews.
+2. Click **New** for an empty pattern. On track 00 set OCT to 2, STEP to 4, then tap Z four times. Each note triggers a kick and advances four rows. Use Home and Tab to move to the snare track.
+3. On track 03 the Acid preset responds to slide and accent. Try Z, X and V. Set a note off with the semicolon key.
+4. Choose instrument 06 in the right bank. Press **F4**, search Openverse or select a local file, click a result to audition, then click **Load into 06**. This changes every event that uses instrument 06. Return to **F2** and enter C-4 on track 06 for original speed.
+5. For hardware, choose instrument 07, select a MIDI output and channel, and optionally set a program. **Test** auditions the instrument. Add notes on track 07. Clock goes to assigned outputs when enabled. The app can drive external devices even if the default audio output fails to open.
+6. **F3** opens the mixer. Scroll horizontally for more tracks. Add up to four inserts per lane. Send A feeds a tempo-synced delay and B feeds a room reverb.
+7. **F6** creates or duplicates patterns. Select a pattern and append it to the song, reorder positions with arrows or use Repeat. **WAV** renders one pass through the order and two seconds of release into a stereo 48 kHz, 16-bit file. Audio from external hardware is excluded.
+
+### Editor reference
+
+| Control | Action |
+| --- | --- |
+| Z S X D C V G B H N J M | Chromatic notes, starting on C |
+| Q 2 W 3 E R 5 T 6 Y 7 U | Next octave |
+| Arrows, Tab, Shift+Tab | Move by field or track |
+| Shift + arrows, Copy, Paste | Select and copy rectangular blocks within the tracker |
+| Cmd/Ctrl + C, X, V, Z | Copy, cut, paste, undo pattern edits |
+| Delete or Backspace | Clear selection |
+| Home, End, Page Up, Page Down | Navigate rows |
+| F1 | Show keyboard and effect reference |
+
+Track, instrument, row and pattern IDs are hexadecimal and start at 00. Type two hex digits in IN, VL, FX and VV for instrument, velocity (00–7F), command and parameter. Set STEP to zero to stay on the same row. Notes replace the previous voice on a lane. Use separate tracks for chords.
+
+| FX | VV |
+| --- | --- |
+| 01–04 | Wet amount for that insert, 00–FF |
+| 05 | Slide to a new Acid note |
+| 06 | Accent strength, minimum 40 hex |
+| 07, 08 | Send levels A and B, 00–FF |
+| 80–FF | MIDI CC value, 00–7F. Subtract 80 hex from FX for the controller number. For example, CA controls CC 74. |
+
+## Samples and projects
+
+The browser accepts WAV, FLAC, MP3 and Ogg Vorbis. Samples decode to mono. [Openverse](https://api.openverse.org/v1/) searches anonymously for CC0 results. The duration filter applies within each ten-result page. Some providers offer compressed previews. The browser labels them and saves the audio you auditioned. Check the source link for details. Local files work offline. On macOS favorites, recent items and the SHA-256 cache live under `~/Library/Application Support/Chasm/`.
+
+**Save** writes version 1 JSON with relative paths and copies referenced audio to a sibling `samples/` directory. Move the JSON and that directory together. Source, title, creator, format, license and link travel with the sample. Limits include 64 MiB per file, 16 million decoded mono frames per sample and 512 MiB of unique decoded project audio.
+
+**Open** also reads the browser project's compact JSON songs in [idm-songs](../idm-songs). It imports rows, notes, velocity, tempo, order repeats and numeric controller commands. Web-specific synths and drums map approximately to native presets. Save imported work to a new file to keep the original web version. The native editor supports 16 monophonic tracks, 256 patterns, 256 rows per pattern and 4,096 order positions. IT modules, plugin hosting and free-form graph editing are outside this release.
+
+## Engine and verification
+
+The desktop crate sends versioned song data to the audio player as owned snapshots. The engine advances in audio samples with fractional phase at 24 ticks per beat. CPAL drives real-time rendering, with a monotonic fallback for MIDI only. The audio callback returns retired snapshots and previews to the UI through a bounded queue. A separate sender thread handles MIDI I/O. CoreMIDI uses Mach timestamps on macOS. Other platforms use timed midir sends. The fixed audio graph routes FunDSP and sampler voices through track inserts, two parallel returns and a stereo limiter. WAV export uses the same graph. Search, decoding, project loading and export run on background threads.
+
+```sh
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings
+cargo test --locked --workspace
+cargo run --locked --release -p chasm-audio --example render -- target/demo.wav
+cargo run --locked --release -p chasm-midi --example loopback
+```
+
+Optional tests play audio, contact Openverse and use FFmpeg for codec fixtures.
+
+```sh
+cargo test --locked --workspace -- --ignored --nocapture --test-threads=1
+```
+
+The macOS loopback probe schedules 144 clocks at 120 BPM with simulated 10 ms audio blocks and 20 ms lead time. One Apple Silicon release run received all 144 clocks. Absolute interval error in microseconds was as follows.
+
+| Measurement | Mean | 95th percentile | Maximum |
+| --- | ---: | ---: | ---: |
+| Packet timestamp | 0.24 | 0.67 | 1.71 |
+| Callback arrival | 16.80 | 48.83 | 75.21 |
+
+These measurements cover local virtual MIDI. USB and physical synthesizer latency remain unmeasured. The status bar counts stream errors reported by CPAL and may miss individual underruns.

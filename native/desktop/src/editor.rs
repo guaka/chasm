@@ -1,0 +1,543 @@
+use super::*;
+const KEYS: [Key; 32] = {
+    use Key::*;
+    [
+        Z,
+        S,
+        X,
+        D,
+        C,
+        V,
+        G,
+        B,
+        H,
+        N,
+        J,
+        M,
+        Q,
+        Num2,
+        W,
+        Num3,
+        E,
+        R,
+        Num5,
+        T,
+        Num6,
+        Y,
+        Num7,
+        U,
+        I,
+        Num9,
+        O,
+        Num0,
+        P,
+        OpenBracket,
+        Equals,
+        CloseBracket,
+    ]
+};
+const HEX: [Key; 16] = {
+    use Key::*;
+    [
+        Num0, Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9, A, B, C, D, E, F,
+    ]
+};
+const COL: f32 = 157.;
+const ROW: f32 = 21.;
+const POS: [f32; 6] = [0., 36., 65., 94., 123., 157.];
+#[derive(Default)]
+pub struct Cursor {
+    row: usize,
+    ch: usize,
+    field: usize,
+    anchor: Option<(usize, usize)>,
+    digit: Option<u8>,
+    scroll: bool,
+}
+impl Cursor {
+    fn bounds(&self) -> (usize, usize, usize, usize) {
+        let (r, t) = self.anchor.unwrap_or((self.row, self.ch));
+        (
+            r.min(self.row),
+            r.max(self.row),
+            t.min(self.ch),
+            t.max(self.ch),
+        )
+    }
+    fn select(&mut self, shift: bool) {
+        if !shift {
+            self.anchor = None;
+        } else {
+            self.anchor.get_or_insert((self.row, self.ch));
+        }
+        self.digit = None;
+        self.scroll = true;
+    }
+}
+fn note_name(n: Option<u8>) -> String {
+    match n {
+        None => "...".into(),
+        Some(OFF) => "===".into(),
+        Some(k) => format!(
+            "{}{}",
+            [
+                "C-", "C#", "D-", "D#", "E-", "F-", "F#", "G-", "G#", "A-", "A#", "B-"
+            ][k as usize % 12],
+            k as i16 / 12 - 1
+        ),
+    }
+}
+impl App {
+    pub fn keys(&mut self, ctx: &Context) {
+        for event in ctx.input(|i| i.events.clone()) {
+            match event {
+                Event::Copy if self.view == View::Pattern => self.copy(),
+                Event::Cut if self.view == View::Pattern => {
+                    self.copy();
+                    self.erase();
+                }
+                Event::Paste(_) if self.view == View::Pattern => self.paste(),
+                Event::Key {
+                    key,
+                    modifiers: m,
+                    pressed: true,
+                    repeat,
+                    ..
+                } => {
+                    if m.command {
+                        match key {
+                            Key::Z => self.undo(),
+                            Key::S => self.file("Save"),
+                            Key::O => self.file("Open"),
+                            Key::N => self.file("New"),
+                            _ => {}
+                        }
+                        continue;
+                    }
+                    match key {
+                        Key::F1 => self.view = View::Help,
+                        Key::F2 => self.view = View::Pattern,
+                        Key::F3 => self.view = View::Mixer,
+                        Key::F4 => self.view = View::Samples,
+                        Key::F6 => self.view = View::Order,
+                        Key::F5 => self.play(),
+                        Key::F8 => self.player.stop(),
+                        Key::Space if !repeat => {
+                            if self.player.position().is_some() {
+                                self.player.stop()
+                            } else {
+                                self.play()
+                            }
+                        }
+                        _ if self.view == View::Pattern => self.edit(key, m.shift, repeat),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    fn copy(&mut self) {
+        let (a, b, c, d) = self.cursor.bounds();
+        self.clip = self.song.patterns[self.pattern].rows[a..=b]
+            .iter()
+            .map(|r| r[c..=d].to_vec())
+            .collect();
+        self.status = format!("Copied {} × {} cells", b - a + 1, d - c + 1);
+    }
+    fn paste(&mut self) {
+        if self.clip.is_empty() {
+            return;
+        }
+        self.remember();
+        for (row, data) in self.song.patterns[self.pattern]
+            .rows
+            .iter_mut()
+            .skip(self.cursor.row)
+            .zip(&self.clip)
+        {
+            for (dest, src) in row.iter_mut().skip(self.cursor.ch).zip(data) {
+                *dest = *src;
+            }
+        }
+        self.change();
+    }
+    fn erase(&mut self) {
+        self.remember();
+        let (a, b, c, d) = self.cursor.bounds();
+        for row in &mut self.song.patterns[self.pattern].rows[a..=b] {
+            for (ch, cell) in row.iter_mut().enumerate().take(d + 1).skip(c) {
+                *cell = Cell {
+                    instrument: ch,
+                    ..Default::default()
+                };
+            }
+        }
+        self.change();
+    }
+    fn edit(&mut self, key: Key, shift: bool, repeat: bool) {
+        use Key::*;
+        let last = self.song.patterns[self.pattern].rows.len() - 1;
+        let tracks = self.song.tracks.len();
+        let c = &mut self.cursor;
+        let old = c.ch;
+        match key {
+            ArrowDown | Enter | ArrowUp | PageUp | PageDown | Home | End | ArrowLeft
+            | ArrowRight | Tab => {
+                c.select(shift && key != Tab);
+                match key {
+                    ArrowDown | Enter => c.row = (c.row + 1).min(last),
+                    ArrowUp => c.row = c.row.saturating_sub(1),
+                    PageDown => c.row = (c.row + 16).min(last),
+                    PageUp => c.row = c.row.saturating_sub(16),
+                    Home => c.row = 0,
+                    End => c.row = last,
+                    Tab => {
+                        c.ch = (c.ch + if shift { tracks - 1 } else { 1 }) % tracks;
+                        c.field = 0;
+                    }
+                    _ => {
+                        let pos = (c.ch * 5
+                            + c.field
+                            + if key == ArrowRight { 1 } else { 5 * tracks - 1 })
+                            % (5 * tracks);
+                        c.field = pos % 5;
+                        c.ch = pos / 5;
+                    }
+                }
+                if c.ch != old {
+                    self.instrument = c.ch;
+                }
+                return;
+            }
+            Minus => {
+                self.octave = self.octave.saturating_sub(1);
+                return;
+            }
+            Plus => {
+                self.octave = (self.octave + 1).min(8);
+                return;
+            }
+            Delete | Backspace => {
+                self.erase();
+                self.cursor.digit = None;
+                return;
+            }
+            Escape => {
+                c.select(false);
+                return;
+            }
+            _ => {}
+        }
+        if repeat {
+            return;
+        }
+        let (row, ch, field) = (c.row, c.ch, c.field);
+        let mut cell = self.song.patterns[self.pattern].rows[row][ch];
+        if field == 0 {
+            let n = if key == Semicolon {
+                OFF
+            } else if let Some(k) = KEYS.iter().position(|k| *k == key) {
+                let note = 12 * (self.octave + 1) + k as u8;
+                if note > 127 {
+                    return;
+                }
+                note
+            } else {
+                return;
+            };
+            cell.note = Some(n);
+            cell.instrument = self.instrument;
+            if n != OFF {
+                self.player.preview_note(self.instrument, n);
+            }
+        } else if let Some(d) = HEX.iter().position(|k| *k == key) {
+            let Some(high) = c.digit.take() else {
+                c.digit = Some(d as u8);
+                return;
+            };
+            let byte = high * 16 + d as u8;
+            match field {
+                1 => {
+                    cell.instrument = (byte as usize).min(self.song.instruments.len() - 1);
+                    self.instrument = cell.instrument;
+                }
+                2 => cell.volume = byte.min(127),
+                3 => cell.fx = byte,
+                _ => cell.value = byte,
+            }
+        } else {
+            return;
+        }
+        self.remember();
+        self.song.patterns[self.pattern].rows[row][ch] = cell;
+        self.cursor.select(false);
+        self.cursor.row = (row + self.step) % (last + 1);
+        self.change();
+    }
+    pub fn grid(&mut self, ui: &mut Ui) {
+        let pos = self.player.position();
+        if let Some((p, _)) = pos
+            && self.follow
+            && p != self.pattern
+            && p < self.song.patterns.len()
+        {
+            self.pattern = p;
+            self.cursor = Cursor::default();
+        }
+        ui.horizontal_wrapped(|ui| {
+            label(ui, "PAT");
+            let old = self.pattern;
+            ui.add(
+                DragValue::new(&mut self.pattern)
+                    .range(0..=self.song.patterns.len() - 1)
+                    .hexadecimal(2, false, true),
+            );
+            if self.pattern != old {
+                self.cursor = Cursor::default();
+                self.follow = false;
+            }
+            let mut n = self.song.patterns[self.pattern].rows.len();
+            label(ui, "ROWS");
+            if ui.add(DragValue::new(&mut n).range(1..=256)).changed() {
+                self.remember();
+                let blank = Pattern::new(1, self.song.tracks.len()).rows.remove(0);
+                self.song.patterns[self.pattern].rows.resize(n, blank);
+                self.cursor.row = self.cursor.row.min(n - 1);
+                self.cursor.select(false);
+                self.change();
+            }
+            label(ui, "OCT");
+            ui.add(DragValue::new(&mut self.octave).range(0..=8));
+            label(ui, "STEP");
+            ui.add(DragValue::new(&mut self.step).range(0..=16));
+            ui.checkbox(&mut self.follow, "Follow");
+            if ui.small_button("Copy").clicked() {
+                self.copy();
+            }
+            if ui.small_button("Paste").clicked() {
+                self.paste();
+            }
+            if ui.small_button("Undo").clicked() {
+                self.undo();
+            }
+        });
+        ui.add_space(4.);
+        let rows = &self.song.patterns[self.pattern].rows;
+        let width = 42. + COL * self.song.tracks.len() as f32;
+        let mut changed = false;
+        ScrollArea::both()
+            .auto_shrink([false, false])
+            .show_viewport(ui, |ui, viewport| {
+                let (rect, response) = ui.allocate_exact_size(
+                    vec2(width, 47. + rows.len() as f32 * ROW),
+                    Sense::click_and_drag(),
+                );
+                let origin = rect.min + vec2(42., 47.);
+                let head = rect.min.y + viewport.min.y;
+                let paint = ui.painter();
+                let first = (viewport.min.y / ROW) as usize;
+                let last = ((viewport.max.y / ROW).ceil() as usize).min(rows.len());
+                let (a, b, c, d) = self.cursor.bounds();
+                let focus = |row, ch| {
+                    Rect::from_min_size(
+                        origin + vec2(ch as f32 * COL, row as f32 * ROW),
+                        vec2(COL, ROW),
+                    )
+                };
+                if self.cursor.scroll {
+                    ui.scroll_to_rect(
+                        focus(self.cursor.row, self.cursor.ch).expand2(vec2(0., 49.)),
+                        None,
+                    );
+                    self.cursor.scroll = false;
+                } else if self.follow
+                    && let Some((p, r)) = pos
+                    && p == self.pattern
+                {
+                    let f = focus(r, self.cursor.ch);
+                    if f.top() < head + 47. || f.bottom() > ui.clip_rect().bottom() {
+                        ui.scroll_to_rect(f, Some(Align::Center));
+                    }
+                }
+                if (response.clicked() || response.dragged())
+                    && let Some(point) = response.interact_pointer_pos()
+                {
+                    let ch = ((point.x - origin.x) / COL) as usize;
+                    if point.x >= origin.x && ch < self.song.tracks.len() && point.y >= head + 47. {
+                        let row = (((point.y - origin.y) / ROW) as usize).min(rows.len() - 1);
+                        let field = POS
+                            .iter()
+                            .skip(1)
+                            .position(|x| (point.x - origin.x) % COL < *x)
+                            .unwrap_or(4);
+                        self.cursor
+                            .select(response.dragged() || ui.input(|i| i.modifiers.shift));
+                        self.cursor.scroll = false;
+                        self.cursor.row = row;
+                        self.cursor.ch = ch;
+                        self.cursor.field = field;
+                        self.instrument = rows[row][ch].instrument;
+                    }
+                }
+                for (r, row) in rows.iter().enumerate().take(last).skip(first) {
+                    let y = origin.y + r as f32 * ROW;
+                    let playing = pos == Some((self.pattern, r));
+                    let bg = if playing {
+                        Color32::from_rgb(50, 72, 48)
+                    } else if r % 4 == 0 {
+                        Color32::from_rgb(32, 39, 51)
+                    } else if r % 2 == 0 {
+                        Color32::from_rgb(21, 25, 32)
+                    } else {
+                        INK
+                    };
+                    paint.rect_filled(
+                        Rect::from_min_size(pos2(rect.min.x, y), vec2(width, ROW)),
+                        0.,
+                        bg,
+                    );
+                    paint.text(
+                        pos2(rect.min.x + 8., y + 10.),
+                        Align2::LEFT_CENTER,
+                        format!("{r:02X}"),
+                        FontId::monospace(13.),
+                        if playing {
+                            LIME
+                        } else if r % 4 == 0 {
+                            AQUA
+                        } else {
+                            MUTED
+                        },
+                    );
+                    for (ch, cell) in row.iter().enumerate() {
+                        let f = focus(r, ch);
+                        if !ui.is_rect_visible(f) {
+                            continue;
+                        }
+                        if (a..=b).contains(&r) && (c..=d).contains(&ch) {
+                            paint.rect_filled(f, 0., Color32::from_rgb(39, 62, 73));
+                        }
+                        let empty = cell.note.is_none() && cell.fx == 0;
+                        let values = [
+                            note_name(cell.note),
+                            format!("{:02X}", cell.instrument),
+                            format!("{:02X}", cell.volume),
+                            format!("{:02X}", cell.fx),
+                            format!("{:02X}", cell.value),
+                        ];
+                        for k in 0..5 {
+                            let selected = r == self.cursor.row
+                                && ch == self.cursor.ch
+                                && k == self.cursor.field;
+                            let x = f.left() + POS[k];
+                            if selected {
+                                paint.rect_filled(
+                                    Rect::from_min_size(
+                                        pos2(x, y),
+                                        vec2(POS[k + 1] - POS[k] - 2., ROW),
+                                    ),
+                                    2.,
+                                    LIME,
+                                );
+                            }
+                            let blank = match k {
+                                0 => cell.note.is_none(),
+                                1 => empty && cell.instrument == ch,
+                                2 => empty && cell.volume == 100,
+                                _ => cell.fx == 0 && cell.value == 0,
+                            };
+                            let color = if selected {
+                                INK
+                            } else if self.song.tracks[ch].mute || blank {
+                                Color32::from_rgb(74, 85, 101)
+                            } else {
+                                [LIME, AQUA, Color32::LIGHT_GRAY, PEACH, PEACH][k]
+                            };
+                            let text = if selected && let Some(digit) = self.cursor.digit {
+                                format!("{digit:X}_")
+                            } else if blank && k > 0 && !selected {
+                                "..".into()
+                            } else {
+                                values[k].clone()
+                            };
+                            paint.text(
+                                pos2(x + 4., y + 10.),
+                                Align2::LEFT_CENTER,
+                                text,
+                                FontId::monospace(13.),
+                                color,
+                            );
+                        }
+                    }
+                }
+                paint.rect_filled(
+                    Rect::from_min_size(pos2(rect.min.x, head), vec2(width, 47.)),
+                    0.,
+                    PANEL,
+                );
+                for (ch, t) in self.song.tracks.iter_mut().enumerate() {
+                    let x = origin.x + ch as f32 * COL;
+                    paint.vline(
+                        x - 1.,
+                        head..=rect.bottom(),
+                        Stroke::new(1.0_f32, Color32::from_gray(49)),
+                    );
+                    paint.text(
+                        pos2(x + 4., head + 12.),
+                        Align2::LEFT_CENTER,
+                        format!("{ch:02X} {}", t.name.chars().take(9).collect::<String>()),
+                        FontId::monospace(13.),
+                        if ch == self.cursor.ch {
+                            LIME
+                        } else {
+                            Color32::WHITE
+                        },
+                    );
+                    paint.text(
+                        pos2(x + 4., head + 34.),
+                        Align2::LEFT_CENTER,
+                        "NTE  IN   VL   FX   VV",
+                        FontId::monospace(10.5),
+                        MUTED,
+                    );
+                    for (i, (name, on)) in [("M", &mut t.mute), ("S", &mut t.solo)]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let r = Rect::from_min_size(
+                            pos2(x + 108. + 22. * i as f32, head + 3.),
+                            vec2(20., 20.),
+                        );
+                        paint.rect_filled(
+                            r,
+                            2.,
+                            if *on {
+                                if i == 0 { PEACH } else { LIME }
+                            } else {
+                                Color32::from_rgb(44, 51, 63)
+                            },
+                        );
+                        paint.text(
+                            r.center(),
+                            Align2::CENTER_CENTER,
+                            name,
+                            FontId::monospace(12.),
+                            if *on { INK } else { MUTED },
+                        );
+                        if response.clicked()
+                            && response
+                                .interact_pointer_pos()
+                                .is_some_and(|p| r.contains(p))
+                        {
+                            *on = !*on;
+                            changed = true;
+                        }
+                    }
+                }
+            });
+        if changed {
+            self.change();
+        }
+    }
+}
