@@ -84,7 +84,7 @@ impl Target {
     // skip redundant undo snapshots, including adjacent CCs on a semitone step.
     fn parameter(self, song: &mut Song, value: Option<u8>, apply: bool) -> Option<Readout> {
         let k = self.index;
-        let drum = matches!(self.kind, Kind::Kick | Kind::Snare | Kind::Hat | Kind::Clap);
+        let drum = self.kind.percussion();
         let melodic = self.bank == Bank::Sound && !drum;
         let logarithmic = melodic && k == 0;
         let envelope_time = melodic && matches!(k, 4 | 5 | 7);
@@ -141,7 +141,7 @@ impl Target {
                     1 => control("Size", &mut layer.scale, 0.1, 2.),
                     2 => unit("X", &mut layer.center[0]),
                     3 => unit("Y", &mut layer.center[1]),
-                    _ => return None,
+                    _ => visual_control(track, self.source?, k, apply, control),
                 }
             }
             Bank::Sound if self.kind == Kind::Midi => return None,
@@ -179,6 +179,44 @@ impl Target {
             }
         })
     }
+}
+
+fn visual_control(
+    track: &mut Track,
+    source: LayerSource,
+    index: usize,
+    apply: bool,
+    control: impl Fn(&'static str, &mut f32, f32, f32) -> Readout,
+) -> Readout {
+    use LayerSource::*;
+    let mut p = track.visual_params(source);
+    let read = match (source, index) {
+        (Instrument | Clip(_), 4) => control("Zoom", &mut p.shape, 1., 2.),
+        (Instrument | Clip(_), 5) => control("Pan X", &mut p.detail, 0., 2.),
+        (Instrument | Clip(_), _) => control("Pan Y", &mut p.response, 0., 2.),
+        (_, 4) => control("Response", &mut p.response, 0., 2.),
+        (_, 5) => {
+            let min = match source {
+                Kaleido => 0.2,
+                Tunnel => 3. / 8.,
+                Echo => 1. / 16.,
+                Blocks => 0.3,
+                Scope | Plasma => 0.1,
+                _ => 0.,
+            };
+            control("Shape", &mut p.shape, min, 2.)
+        }
+        _ => control(
+            "Detail",
+            &mut p.detail,
+            if source == Scope { 0.1 } else { 0. },
+            2.,
+        ),
+    };
+    if apply && read.changed {
+        track.set_visual_params(source, p);
+    }
+    read
 }
 
 fn scale_name(scale: engine::Scale) -> &'static str {
@@ -308,7 +346,13 @@ impl App {
             || (self.input.prefs.mode == Mode::Auto && offset == 8);
         let color = if offset == 0 { LIME } else { PEACH };
         let bank = if offset == 0 { "A" } else { "B" };
-        let title = if pitch { "PITCH" } else { "KIT" };
+        let title = if config.drum_track.is_some() {
+            "DRUM MAP"
+        } else if pitch {
+            "PITCH"
+        } else {
+            "KIT"
+        };
         ui.colored_label(color, format!("BANK {bank}   /   {title}"));
         for first in [4, 0] {
             ui.columns(4, |cols| {
@@ -323,7 +367,12 @@ impl App {
                         self.octave,
                         pad,
                     );
-                    let title = if pitch {
+                    let title = if let Some(track) = config.drum_track {
+                        self.song.instruments[track]
+                            .kind
+                            .mapped_drum(route.note)
+                            .map_or_else(String::new, |d| d.label().to_owned())
+                    } else if pitch {
                         format!("{}{}", NOTES[note as usize % 12], note as i16 / 12 - 1)
                     } else {
                         if self.song.controller.tracks[pad].is_some()
@@ -695,6 +744,7 @@ mod tests {
         let mut song = Song {
             video_layers: (0..2)
                 .map(|track| VideoLayer {
+                    pinned: false,
                     track,
                     source: LayerSource::Horizon,
                     scale: 1.,

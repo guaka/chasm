@@ -36,6 +36,8 @@ cat > "$contents/Info.plist" <<PLIST
     <key>CFBundleShortVersionString</key><string>$version</string>
     <key>CFBundleVersion</key><string>$version</string>
     <key>CFBundlePackageType</key><string>APPL</string>
+    <key>NSCameraUseContinuityCameraDeviceType</key><true/>
+    <key>NSCameraUsageDescription</key><string>Use the camera as a live video layer in Chasm when you start it.</string>
     <key>NSHighResolutionCapable</key><true/>
 </dict>
 </plist>

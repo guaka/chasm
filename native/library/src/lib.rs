@@ -3,6 +3,7 @@ mod decode;
 mod it;
 mod openverse;
 pub mod video;
+pub mod picture;
 pub use openverse::search;
 
 use anyhow::{Context, Result, ensure};
@@ -93,11 +94,21 @@ impl History {
 }
 
 fn read(path: &Path) -> Result<Vec<u8>> {
+    read_bounded(path, MAX_FILE)
+}
+
+fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let file = fs::File::open(path).with_context(|| format!("Cannot open {}", path.display()))?;
     ensure!(file.metadata()?.is_file(), "Expected an ordinary file");
-    let mut bytes = vec![];
-    file.take((MAX_FILE + 1) as u64).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= MAX_FILE, "File exceeds 64 MiB limit");
+    let length = usize::try_from(file.metadata()?.len())?;
+    ensure!(length <= limit, "File exceeds {} MiB limit", limit >> 20);
+    let mut bytes = Vec::with_capacity(length);
+    file.take((limit + 1) as u64).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= limit,
+        "File exceeds {} MiB limit",
+        limit >> 20
+    );
     Ok(bytes)
 }
 
@@ -108,7 +119,15 @@ fn parent(path: &Path) -> &Path {
 }
 
 fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
-    ensure!(data.len() <= MAX_FILE, "File exceeds 64 MiB limit");
+    write_bounded(path, data, MAX_FILE)
+}
+
+fn write_bounded(path: &Path, data: &[u8], limit: usize) -> Result<()> {
+    ensure!(
+        data.len() <= limit,
+        "File exceeds {} MiB limit",
+        limit >> 20
+    );
     fs::create_dir_all(parent(path))?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent(path))?;
     tmp.write_all(data)?;
@@ -241,6 +260,7 @@ fn portable_song(path: &Path, song: &Song) -> Result<Song> {
         }
         sample.path.clone_from(&written[&sample.path]);
     }
+    picture::store(parent(path), &mut portable)?;
     video::store(parent(path), &mut portable)?;
     Ok(portable)
 }
@@ -302,6 +322,7 @@ fn hydrate(path: &Path, mut song: Song) -> Result<Song> {
         sample.pcm = pcm.clone();
         sample.path = file.to_str().context("Non-UTF8 project path")?.to_owned();
     }
+    picture::hydrate(&root, &mut song)?;
     video::hydrate(&root, &mut song)?;
     song.validate()?;
     Ok(song)

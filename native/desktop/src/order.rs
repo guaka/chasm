@@ -19,6 +19,8 @@ enum Edit {
     New,
     Duplicate,
     Insert,
+    DropAt(usize, usize),
+    Unique,
     Append,
     Replace,
     Repeat,
@@ -29,8 +31,20 @@ impl Edit {
     fn enabled(self, song: &Song, src: usize, step: usize) -> bool {
         let n = song.order.len();
         match self {
-            Self::New | Self::Duplicate => song.patterns.len() < 256,
+            Self::New | Self::Duplicate => song.patterns.len() < 256 && n < LIMIT,
             Self::Insert | Self::Append | Self::Repeat => n < LIMIT,
+            Self::DropAt(pattern, index) => {
+                n < LIMIT && pattern < song.patterns.len() && index <= n
+            }
+            Self::Unique => {
+                song.patterns.len() < 256
+                    && song
+                        .order
+                        .iter()
+                        .filter(|&&id| id == song.order[step])
+                        .nth(1)
+                        .is_some()
+            }
             Self::Replace => song.order[step] != src,
             Self::Move(a, b) => a < n && b < n && a != b,
             Self::Remove => n > 1,
@@ -49,11 +63,23 @@ impl Edit {
                     p.clone()
                 };
                 song.patterns.push(pattern);
-                return (song.patterns.len() - 1, step);
+                let id = song.patterns.len() - 1;
+                order.push(id);
+                return (id, order.len() - 1);
             }
             Self::Append => {
                 order.push(src);
                 order.len() - 1
+            }
+            Self::DropAt(pattern, index) => {
+                order.insert(index, pattern);
+                index
+            }
+            Self::Unique => {
+                let id = song.patterns.len();
+                song.patterns.push(song.patterns[order[step]].clone());
+                order[step] = id;
+                return (id, step);
             }
             Self::Insert | Self::Repeat => {
                 let pattern = if self == Self::Repeat {
@@ -91,6 +117,7 @@ struct Selection {
 }
 
 struct DragStep(usize);
+struct DragPattern(usize);
 
 fn starts(song: &Song) -> Vec<usize> {
     let mut offsets = Vec::with_capacity(song.order.len() + 1);
@@ -289,8 +316,8 @@ impl App {
         let enabled = Edit::Duplicate.enabled(&self.song, self.pattern, 0);
         if ui
             .add_enabled(enabled, Button::new("+"))
-            .on_hover_text("Duplicate this pattern (F6 → + New for a blank pattern)")
-            .on_disabled_hover_text("Pattern limit reached (256)")
+            .on_hover_text("Duplicate this pattern and append it to the song")
+            .on_disabled_hover_text("Pattern or song order limit reached")
             .clicked()
         {
             self.duplicate_pattern();
@@ -311,7 +338,12 @@ impl App {
     }
 
     fn order_keys(&mut self, ctx: &Context, selection: &mut Selection) -> Option<Edit> {
-        if self.view != View::Order || ctx.wants_keyboard_input() || self.confirm.is_some() {
+        if self.settings_open
+            || self.mp4.is_some()
+            || self.view != View::Order
+            || ctx.wants_keyboard_input()
+            || self.confirm.is_some()
+        {
             return None;
         }
         let step = selection.step;
@@ -363,6 +395,7 @@ impl App {
                     Key::Enter | Key::Insert => Some(Edit::Insert),
                     Key::R => Some(Edit::Replace),
                     Key::D => Some(Edit::Repeat),
+                    Key::U => Some(Edit::Unique),
                     Key::Delete | Key::Backspace => Some(Edit::Remove),
                     Key::E => {
                         self.select_pool(self.song.order[selection.step]);
@@ -383,6 +416,10 @@ impl App {
         let mut undo = false;
         let mut edit = self.order_keys(ui.ctx(), &mut selection);
         let offsets = starts(&self.song);
+        let mut uses = vec![0usize; self.song.patterns.len()];
+        for &pattern in &self.song.order {
+            uses[pattern] += 1;
+        }
         let play = self.player.position();
         let live = self
             .player
@@ -441,7 +478,11 @@ impl App {
             ui.horizontal(|ui| {
                 for (title, action) in [("+ New", Edit::New), ("Duplicate", Edit::Duplicate)] {
                     if ui
-                        .add_enabled(self.song.patterns.len() < 256, Button::new(title))
+                        .add_enabled(
+                            action.enabled(&self.song, self.pattern, selection.step),
+                            Button::new(title),
+                        )
+                        .on_hover_text("Create a pattern and append it to the song")
                         .clicked()
                     {
                         edit = Some(action);
@@ -452,7 +493,7 @@ impl App {
                     self.follow = false;
                 }
             });
-            label(ui, "← → Pick · Double-click edit");
+            label(ui, "Drag to insert · Shift-click appends");
             let mut choice = None;
             list(
                 ui,
@@ -465,9 +506,23 @@ impl App {
                     let pattern = &self.song.patterns[n];
                     let tint = color(n);
                     let current = play.is_some_and(|(pat, _)| pat == n);
-                    let (r, response) = card(ui, 77., n == self.pattern, current, Sense::click());
+                    let (r, response) =
+                        card(ui, 77., n == self.pattern, current, Sense::click_and_drag());
                     let p = ui.painter();
                     caption(p, r.min + vec2(10., 15.), format!("PAT {n:02X}"), 14., tint);
+                    if r.width() > 181. {
+                        caption(
+                            p,
+                            r.min + vec2(77., 15.),
+                            if uses[n] == 0 {
+                                "unused".into()
+                            } else {
+                                format!("×{}", uses[n])
+                            },
+                            11.,
+                            if uses[n] == 0 { MUTED } else { tint },
+                        );
+                    }
                     caption(
                         p,
                         pos2(r.right() - 70., r.top() + 15.),
@@ -483,15 +538,20 @@ impl App {
                                 / pattern.length() as f32;
                         p.vline(x, roll.y_range(), Stroke::new(1_f32, Color32::WHITE));
                     }
-                    if response.clicked() {
+                    if self.song.order.len() < LIMIT {
+                        response.dnd_set_drag_payload(DragPattern(n));
+                    }
+                    if response.clicked() && ui.input(|i| i.modifiers.shift) {
+                        edit = Some(Edit::DropAt(n, self.song.order.len()));
+                    } else if response.clicked() {
                         choice = Some((n, response.double_clicked()));
                     }
                     response
-                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_cursor(CursorIcon::Grab)
                         .on_hover_text(format!(
-                            "{} · used {} times",
+                            "{} · used {} times\nDouble-click to edit · Drop above or below a step",
                             duration(&self.song, pattern.length()),
-                            self.song.order.iter().filter(|&&v| v == n).count()
+                            uses[n]
                         ));
                 },
             );
@@ -507,12 +567,15 @@ impl App {
             let source = self.pattern;
             let mut open = None;
             let song = &self.song;
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.colored_label(LIME, format!("STEP {step:03X}"));
-                label(ui, format!("· PAT {:02X}", song.order[step]));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.colored_label(color(source), format!("SOURCE {source:02X}"));
-                });
+                let pat = song.order[step];
+                ui.colored_label(color(pat), format!("PAT {pat:02X}"));
+                if uses[pat] > 1 {
+                    label(ui, format!("shared ×{}", uses[pat]));
+                }
+                ui.separator();
+                ui.colored_label(color(source), format!("SOURCE {source:02X}"));
             });
             let mut button = |ui: &mut Ui, title: &str, cmd: Edit, hint: &str| {
                 if ui
@@ -523,7 +586,7 @@ impl App {
                     edit = Some(cmd);
                 }
             };
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 button(
                     ui,
                     "Insert after",
@@ -543,7 +606,7 @@ impl App {
                     "Shift + Enter · Add source at the end",
                 );
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 button(
                     ui,
                     "↑",
@@ -557,6 +620,12 @@ impl App {
                     "Shift + ↓ · Move step down",
                 );
                 button(ui, "Repeat", Edit::Repeat, "D · Repeat this step");
+                button(
+                    ui,
+                    "Make unique",
+                    Edit::Unique,
+                    "U · Copy a shared pattern for this step only",
+                );
                 button(ui, "Remove", Edit::Remove, "Delete · Remove this step");
                 if ui
                     .button("Edit")
@@ -614,6 +683,13 @@ impl App {
                             },
                         );
                         caption(p, at(62.), format!("{pat:02X}"), 15., color(pat));
+                        if pat == source {
+                            p.rect_filled(
+                                Rect::from_center_size(at(54.), vec2(3., 17.)),
+                                1.,
+                                color(pat),
+                            );
+                        }
                         caption(p, at(107.), format!("{rows:3}"), 12., MUTED);
                         let thumb =
                             Rect::from_min_max(r.min + vec2(148., 6.), r.max - vec2(160., 6.));
@@ -655,7 +731,18 @@ impl App {
                             let y = if from.0 < n { r.bottom() } else { r.top() };
                             p.hline(r.x_range(), y, Stroke::new(2_f32, LIME));
                         }
-                        if let Some(from) = response.dnd_release_payload::<DragStep>() {
+                        if let Some(pattern) = response.dnd_hover_payload::<DragPattern>() {
+                            let below = ui.input(|i| {
+                                i.pointer
+                                    .hover_pos()
+                                    .is_some_and(|pos| pos.y >= r.center().y)
+                            });
+                            let y = if below { r.bottom() } else { r.top() };
+                            p.hline(r.x_range(), y, Stroke::new(3_f32, color(pattern.0)));
+                            if response.dnd_release_payload::<DragPattern>().is_some() {
+                                edit = Some(Edit::DropAt(pattern.0, n + usize::from(below)));
+                            }
+                        } else if let Some(from) = response.dnd_release_payload::<DragStep>() {
                             edit = Some(Edit::Move(from.0, n));
                         }
                         response
@@ -686,10 +773,9 @@ impl App {
             if pat != self.pattern {
                 self.select_pool(pat);
                 selection.reveal_pattern = true;
-            } else {
-                selection.step = step;
-                selection.reveal_step = true;
             }
+            selection.step = step;
+            selection.reveal_step = true;
             self.change();
         }
         selection.visible_source = Some(self.pattern);
@@ -705,9 +791,8 @@ mod tests {
     fn edits_keep_source_and_destination_independent() {
         let mut s = Song::blank();
         let selection = Edit::New.apply(&mut s, 0, 0);
-        assert_eq!(selection, (1, 0));
-        assert_eq!(s.order, [0]);
-        assert_eq!(Edit::Append.apply(&mut s, 1, 0), (1, 1));
+        assert_eq!(selection, (1, 1));
+        assert_eq!(s.order, [0, 1]);
         assert_eq!(Edit::Insert.apply(&mut s, 1, 0), (1, 1));
         assert_eq!(s.order, [0, 1, 1]);
         assert_eq!(Edit::Repeat.apply(&mut s, 0, 1), (0, 2));
@@ -731,9 +816,8 @@ mod tests {
         s.patterns[0].rows[0][0].note = Some(60);
         s.patterns[0].track_lengths[0] = 5;
         s.patterns[0].note_columns[0] = 3;
-        let order = s.order.clone();
-        Edit::Duplicate.apply(&mut s, 0, 0);
-        assert_eq!(s.order, order);
+        assert_eq!(Edit::Duplicate.apply(&mut s, 0, 0), (1, 1));
+        assert_eq!(s.order, [0, 1]);
         assert_eq!(s.patterns[1].track_length(0), 5);
         assert_eq!(s.patterns[1].note_columns[0], 3);
         assert_eq!(s.patterns[1].rows[0][0].note, Some(60));
@@ -744,6 +828,25 @@ mod tests {
         assert_eq!(starts(&s), [0, 32, 48, 64]);
         assert_eq!(duration(&s, 64), "0:08.0");
         assert_eq!(duration(&s, 480), "1:00.0");
+    }
+
+    #[test]
+    fn pool_drops_preserve_source_and_unique_only_detaches_one_step() {
+        let mut s = Song::blank();
+        Edit::New.apply(&mut s, 0, 0);
+        assert_eq!(Edit::DropAt(1, 0).apply(&mut s, 0, 0), (0, 0));
+        assert_eq!(Edit::DropAt(1, 1).apply(&mut s, 0, 0), (0, 1));
+        assert_eq!(s.order, [1, 1, 0, 1]);
+        s.patterns[1].rows[0][0].note = Some(48);
+        assert!(!Edit::Unique.enabled(&s, 1, 2));
+        assert_eq!(Edit::Unique.apply(&mut s, 0, 1), (2, 1));
+        assert_eq!(s.order, [1, 2, 0, 1]);
+        assert_eq!(s.patterns[2].rows[0][0].note, Some(48));
+        s.patterns[2].rows[0][0].note = Some(60);
+        assert_eq!(s.patterns[1].rows[0][0].note, Some(48));
+        assert!(!Edit::DropAt(3, 0).enabled(&s, 0, 0));
+        assert!(!Edit::DropAt(0, 5).enabled(&s, 0, 0));
+        s.validate().unwrap();
     }
 
     #[test]
@@ -758,11 +861,19 @@ mod tests {
             assert!(!action.enabled(&s, 0, 0));
         }
         s.order = vec![0; LIMIT];
-        for action in [Edit::Insert, Edit::Append, Edit::Repeat] {
+        for action in [
+            Edit::New,
+            Edit::Duplicate,
+            Edit::Insert,
+            Edit::Append,
+            Edit::Repeat,
+            Edit::DropAt(0, 0),
+        ] {
             assert!(!action.enabled(&s, 0, 0));
         }
         s.patterns.resize_with(256, || Pattern::new(1, 16));
         assert!(!Edit::New.enabled(&s, 0, 0));
         assert!(!Edit::Duplicate.enabled(&s, 0, 0));
+        assert!(!Edit::Unique.enabled(&s, 0, 0));
     }
 }

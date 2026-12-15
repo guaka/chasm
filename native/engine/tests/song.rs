@@ -1,4 +1,123 @@
 use chasm_engine::*;
+
+#[test]
+fn nna_persists_and_old_projects_keep_cut() {
+    let mut song = Song::blank();
+    song.instruments[0].nna = Nna::Fade;
+    song.instruments[0].fadeout = 48;
+    let mut json = serde_json::to_value(song).unwrap();
+    let saved = Song::from_value(json.clone()).unwrap();
+    assert_eq!(
+        (saved.instruments[0].nna, saved.instruments[0].fadeout),
+        (Nna::Fade, 48)
+    );
+    let old = json["instruments"][0].as_object_mut().unwrap();
+    old.remove("nna");
+    old.remove("fadeout");
+    let restored = Song::from_value(json).unwrap();
+    assert_eq!(restored.instruments[0].nna, Nna::Cut);
+    assert_eq!(restored.instruments[0].fadeout, 32);
+}
+
+#[test]
+fn web_kit_notes_and_filter_commands_survive_import() {
+    let song = Song::from_json(r#"{"trackInstruments":{"0":"808","1":"909"},"patterns":[{"channels":[{"0":{"n":"D#3","fx":"Z","fv":"40"}},{"0":{"n":"D#3"}}]}]}"#).unwrap();
+    let row = &song.patterns[0].rows[0];
+    assert_eq!((row[0].fx, row[0].value), (MIDI_MACRO, 0x40));
+    for (ch, drum) in [Drum::Cowbell, Drum::Ride].into_iter().enumerate() {
+        assert_eq!(row[ch].note, Some(51));
+        assert_eq!(
+            song.instruments[row[ch].instrument].kind.mapped_drum(51),
+            Some(drum)
+        );
+    }
+}
+
+#[test]
+fn drum_machine_voices_and_controls_round_trip() {
+    let mut song = Song::blank();
+    song.instruments[0] = Instrument::preset(Kind::Drum808(Drum::Kick));
+    song.instruments[1] = Instrument::preset(Kind::Drum909(Drum::OpenHat));
+    song.instruments[0].decay = 2.4;
+    song.instruments[1].brightness = 0.42;
+    song.instruments[1].drive = 0.8;
+    let restored = Song::from_json(&serde_json::to_string(&song).unwrap()).unwrap();
+    assert_eq!(restored.instruments[0].kind, Kind::Drum808(Drum::Kick));
+    assert_eq!(restored.instruments[1].kind, Kind::Drum909(Drum::OpenHat));
+    assert_eq!(restored.instruments[0].decay, 2.4);
+    assert_eq!(restored.instruments[1].brightness, 0.42);
+    assert_eq!(restored.instruments[1].drive, 0.8);
+}
+
+#[test]
+fn visual_settings_survive_without_an_active_layer_and_reset_independently() {
+    use LayerSource::*;
+    let mut song = Song::blank();
+    let a = VisualParams {
+        note_font: NoteFont::Sans,
+        response: 0.6,
+        shape: 1.5,
+        detail: 0.,
+        grade: ColorGrade {
+            gradient: true,
+            stops: [[4, 8, 24], [250, 140, 50]],
+            colors: 4,
+            midtones: [[152, 68, 254], [248, 73, 99]],
+            filter: VisualFilter::Solarize,
+            mix: 0.75,
+        },
+        ghost: 0.3,
+        soft_edges: 0.72,
+        clip_mirror: 0.6,
+        clip_datamosh: 0.8,
+        drift: 0.5,
+        beat_zoom: 0.8,
+    };
+    let b = VisualParams {
+        response: 1.2,
+        shape: 0.5,
+        detail: 2.,
+        ..Default::default()
+    };
+    song.tracks[0].set_visual_params(Orbit, a);
+    song.tracks[1].set_visual_params(Orbit, b);
+    song.tracks[0].set_visual_params(Tunnel, b);
+    song.tracks[2].set_visual_params(Clip(2), a);
+    let mut restored = Song::from_json(&serde_json::to_string(&song).unwrap()).unwrap();
+    assert_eq!(restored.tracks[0].visual_params(Orbit), a);
+    assert_eq!(restored.tracks[2].visual_params(Instrument), a);
+    restored.tracks[0].set_visual_params(Orbit, VisualParams::default());
+    assert_eq!(
+        restored.tracks[0].visual_params(Orbit),
+        VisualParams::default()
+    );
+    assert_eq!(restored.tracks[1].visual_params(Orbit), b);
+    assert_eq!(restored.tracks[0].visual_params(Tunnel), b);
+    restored.tracks[1].set_visual_params(Echo, VisualParams { detail: 3., ..a });
+    assert!(restored.validate().is_err());
+}
+
+#[test]
+fn melodic_settings_round_trip_and_old_acid_loads() {
+    let mut song = Song::blank();
+    song.instruments[3].drive = 0.77;
+    song.instruments[3].square_mix = 0.44;
+    song.instruments[8].brightness = 0.21;
+    let mut json = serde_json::to_value(song).unwrap();
+    let saved: Song = serde_json::from_value(json.clone()).unwrap();
+    saved.validate().unwrap();
+    assert_eq!(saved.instruments[3].drive, 0.77);
+    assert_eq!(saved.instruments[3].square_mix, 0.44);
+    assert_eq!(saved.instruments[8].brightness, 0.21);
+    let acid = json["instruments"][3].as_object_mut().unwrap();
+    for key in ["drive", "square_mix", "brightness"] {
+        acid.remove(key);
+    }
+    let old: Song = serde_json::from_value(json).unwrap();
+    old.validate().unwrap();
+    assert_eq!(old.instruments[3].square_mix, 0.);
+}
+
 #[test]
 fn transport() {
     let s = Song {
@@ -298,4 +417,166 @@ fn layers_keep_their_order_and_positions() {
     assert_eq!(restored.video_layers[1].source, LayerSource::Clip(2));
     song.video_layers[0].track = 3;
     assert!(song.validate().is_err());
+}
+
+#[test]
+fn legacy_color_ranges_have_two_stops() {
+    let grade: ColorGrade =
+        serde_json::from_str(r#"{"gradient":true,"stops":[[1,2,3],[4,5,6]]}"#).unwrap();
+    assert_eq!(grade.colors, 2);
+    assert_eq!(grade.stops, [[1, 2, 3], [4, 5, 6]]);
+}
+
+#[test]
+fn video_soft_edges_are_local_and_default_to_zero() {
+    let old: VisualParams = serde_json::from_str(r#"{"shape":1.5}"#).unwrap();
+    assert_eq!(old.soft_edges, 0.);
+    let mut song = Song::blank();
+    let source = LayerSource::Clip(0);
+    song.tracks[1].set_visual_params(
+        source,
+        VisualParams {
+            soft_edges: 0.63,
+            ..old
+        },
+    );
+    let mut back = Song::from_json(&serde_json::to_string(&song).unwrap()).unwrap();
+    assert_eq!(back.tracks[0].visual_params(source).soft_edges, 0.);
+    assert_eq!(back.tracks[1].visual_params(source).soft_edges, 0.63);
+    back.tracks[1].set_visual_params(
+        source,
+        VisualParams {
+            soft_edges: 1.01,
+            ..old
+        },
+    );
+    assert!(back.validate().is_err());
+}
+
+#[test]
+fn append_track_preserves_long_lanes_and_imported_sounds() {
+    let mut song = Song::default();
+    let ch = song.tracks.len();
+    song.patterns[1].resize(32, 1, 45);
+    song.instruments.push(Instrument::preset(Kind::Video));
+    song.add_video_layer(1);
+    song.video_layers[0].source = LayerSource::Clip(ch);
+    let cell = &mut song.patterns[1].rows[44][1];
+    cell.instrument = ch;
+    cell.note = Some(54);
+    let old = song.clone();
+    assert_eq!(song.add_track(), Some(ch));
+    assert_eq!(song.order, old.order);
+    assert_eq!(song.instruments[ch].kind, Kind::Analog);
+    assert_eq!(song.instruments[ch + 1].kind, Kind::Video);
+    assert_eq!(song.video_layers[0].source, LayerSource::Clip(ch + 1));
+    for (p, prev) in song.patterns.iter().zip(old.patterns) {
+        assert_eq!(p.track_length(ch), p.length());
+        assert_eq!(p.rows.len(), prev.rows.len());
+        for (row, mut before) in p.rows.iter().zip(prev.rows) {
+            for c in &mut before {
+                if c.instrument == ch {
+                    c.instrument += 1;
+                }
+            }
+            assert_eq!(row[..ch], before);
+            assert_eq!(
+                row[ch],
+                Cell {
+                    instrument: ch,
+                    ..Default::default()
+                }
+            );
+        }
+    }
+    let restored = Song::from_json(&serde_json::to_string(&song).unwrap()).unwrap();
+    assert_eq!(restored.patterns[1].rows[44][1].instrument, ch + 1);
+    assert_eq!(restored.tracks.len(), ch + 1);
+}
+
+#[test]
+fn add_track_is_bounded_and_new_clock_joins_current_row() {
+    let mut song = Song::blank();
+    let mut clock = Transport::new(Some(0));
+    for _ in 0..20 {
+        clock.advance(&song, 50).unwrap();
+    }
+    let ch = song.add_track().unwrap();
+    for _ in 0..20 {
+        let tick = clock.advance(&song, 50).unwrap();
+        assert_eq!(usize::from(tick.track_rows[ch]), tick.row);
+    }
+    for n in ch + 1..MAX_TRACKS {
+        assert_eq!(song.add_track(), Some(n));
+    }
+    assert_eq!(song.add_track(), None);
+    song.validate().unwrap();
+    assert_eq!(song.instruments.len(), MAX_TRACKS);
+    let mut full = Song::blank();
+    full.instruments.resize_with(256, Instrument::default);
+    assert_eq!(full.add_track(), None);
+    assert_eq!(full.tracks.len(), 16);
+    full.validate().unwrap();
+}
+
+#[test]
+fn kit_piece_settings_survive_roundtrip_and_legacy_kits_keep_defaults() {
+    for kind in [Kind::Kit808, Kind::Kit909] {
+        let mut song = Song::blank();
+        song.instruments[0] = Instrument::preset(kind);
+        let legacy = serde_json::to_string(&song).unwrap();
+        assert!(!legacy.contains("\"drums\""));
+        let mut song = Song::from_json(&legacy).unwrap();
+        let kit = &mut song.instruments[0];
+        let closed = kit.drum_params(Drum::ClosedHat);
+        let mut open = kit.drum_params(Drum::OpenHat);
+        open.volume = 0.36;
+        open.pan = -0.75;
+        open.sends = [0.35, 0.2];
+        open.pitch = -7.;
+        open.decay = 0.58;
+        open.tone = 0.3;
+        open.drive = 0.95;
+        open.mute = true;
+        kit.drums.insert(Drum::OpenHat, open);
+        kit.drum_solo = Some(Drum::Snare);
+        let restored = Song::from_json(&serde_json::to_string(&song).unwrap()).unwrap();
+        let kit = &restored.instruments[0];
+        assert_eq!(kit.drum_solo, Some(Drum::Snare));
+        assert_eq!(kit.drum_params(Drum::ClosedHat), closed);
+        assert_eq!(kit.drum_params(Drum::OpenHat), open);
+        song.instruments[0]
+            .drums
+            .get_mut(&Drum::OpenHat)
+            .unwrap()
+            .volume = 3.;
+        assert!(song.validate().is_err());
+    }
+}
+
+#[test]
+fn old_machinery_layers_and_controls_reopen_as_mirror() {
+    let mut song = Song::blank();
+    song.add_video_layer(0);
+    song.video_layers[0].source = LayerSource::Mirror;
+    let settings = VisualParams {
+        shape: 1.47,
+        detail: 0.84,
+        ..Default::default()
+    };
+    song.tracks[0].set_visual_params(LayerSource::Mirror, settings);
+    let old = serde_json::to_string(&song)
+        .unwrap()
+        .replace("Mirror", "Machinery");
+    let restored = Song::from_json(&old).unwrap();
+    assert_eq!(restored.video_layers[0].source, LayerSource::Mirror);
+    assert_eq!(
+        restored.tracks[0].visual_params(LayerSource::Mirror),
+        settings
+    );
+    assert!(
+        !serde_json::to_string(&restored)
+            .unwrap()
+            .contains("Machinery")
+    );
 }

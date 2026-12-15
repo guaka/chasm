@@ -43,7 +43,7 @@ pub(crate) struct Master {
     slope: f32,
     attack: f32,
     release: f32,
-    envelope: [f32; 3],
+    pub(crate) envelope: [f32; 3],
     drive: f32,
     ceiling: f32,
     recovery: f32,

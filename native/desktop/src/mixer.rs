@@ -228,11 +228,12 @@ pub(super) fn toggle(ui: &mut Ui, name: &str, on: &mut bool, color: Color32, hel
 impl App {
     pub(super) fn mixer(&mut self, ui: &mut Ui) {
         let mut changed = false;
-        let mut selected = self.mixer_track.min(self.song.tracks.len() - 1);
+        let mut added = false;
         let solo = self.song.tracks.iter().any(|t| t.solo);
         let muted = self.song.tracks.iter().any(|t| t.mute);
         ui.horizontal(|ui| {
             ui.heading("Mixer");
+            added = self.add_track_button(ui);
             ui.separator();
             if ui.add_enabled(muted, Button::new("Unmute all")).clicked() {
                 for t in &mut self.song.tracks {
@@ -268,9 +269,10 @@ impl App {
         ui.add_space(6.);
         let height = ui.available_height();
         let width = ui.available_width() - 268.;
+        let mut selected = self.mixer_track.min(self.song.tracks.len() - 1);
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(vec2(width, height), Layout::top_down(Align::Min), |ui| {
-                changed |= self.tracks(ui, width, height, &mut selected);
+                changed |= self.tracks(ui, width, height, &mut selected, added);
             });
             ui.vertical(|ui| {
                 panel().show(ui, |ui| {
@@ -298,7 +300,14 @@ impl App {
         }
     }
 
-    fn tracks(&mut self, ui: &mut Ui, width: f32, height: f32, selected: &mut usize) -> bool {
+    fn tracks(
+        &mut self,
+        ui: &mut Ui,
+        width: f32,
+        height: f32,
+        selected: &mut usize,
+        added: bool,
+    ) -> bool {
         let mut changed = false;
         let solo = self.song.tracks.iter().any(|t| t.solo);
         ui.spacing_mut().item_spacing = vec2(5., 3.);
@@ -348,7 +357,11 @@ impl App {
                         };
                         let r =
                             Rect::from_min_size(ui.next_widget_position(), vec2(width - 12., h));
+                        if added && active {
+                            ui.scroll_to_rect(r, Some(Align::BOTTOM));
+                        }
                         ui.painter().rect_filled(r, 4., bg);
+                        self.picture_drop.track(ui, n, r);
                         let mut edited = false;
                         ui.horizontal(|ui| {
                             ui.set_height(h);
@@ -581,7 +594,7 @@ impl App {
         label(ui, "SHARED SENDS  /  ALL TRACKS");
         for (kind, color, name) in [
             (FxKind::Delay, AQUA, "A   Tempo delay"),
-            (FxKind::Reverb, PEACH, "B   Room reverb"),
+            (FxKind::Reverb, PEACH, "B   Reverb"),
         ] {
             ui.push_id(name, |ui| {
                 ui.colored_label(color, name);
@@ -642,6 +655,38 @@ fn effect_controls(ui: &mut Ui, kind: FxKind, params: &mut TimeFx, bpm: f64) -> 
             percent(ui, "Tone", &mut params.tone, 0., 100.);
         }
         FxKind::Reverb => {
+            ui.horizontal(|ui| {
+                ComboBox::from_id_salt("reverb model")
+                    .width(124.)
+                    .selected_text(format!("{:?}", params.reverb))
+                    .show_ui(ui, |ui| {
+                        for model in [
+                            Reverb::Classic,
+                            Reverb::Studio,
+                            Reverb::Plate,
+                            Reverb::Hall,
+                            Reverb::Cathedral,
+                        ] {
+                            if ui
+                                .selectable_label(params.reverb == model, format!("{model:?}"))
+                                .clicked()
+                            {
+                                params.select_reverb(model);
+                            }
+                        }
+                    });
+                if ui.small_button("Reset").clicked() {
+                    params.select_reverb(params.reverb);
+                }
+            });
+            if params.reverb != Reverb::Classic {
+                ui.add(
+                    Slider::new(&mut params.predelay_ms, 0.0..=160.)
+                        .suffix(" ms")
+                        .text("Pre-delay"),
+                );
+                percent(ui, "Diffusion", &mut params.diffusion, 0., 100.);
+            }
             percent(ui, "Size", &mut params.room_size, 25., 200.);
             percent(ui, "Decay", &mut params.decay, 0., 99.);
             percent(ui, "Damping", &mut params.damping, 0., 98.);

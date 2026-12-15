@@ -5,7 +5,7 @@ mod sound;
 use super::{digest, put_asset, read, write_atomic};
 use crate::openverse::{download, request};
 use anyhow::{Context, Result, ensure};
-use engine::{Sample, Song, Video};
+use engine::{Sample, Song, Video, VideoResolution};
 use serde_json::Value;
 pub use sound::has_sound;
 use std::collections::{HashMap, HashSet};
@@ -16,10 +16,8 @@ use std::{
     process::{Command, Stdio},
 };
 
-pub const WIDTH: usize = 512;
-pub const HEIGHT: usize = 288;
 pub const FPS: usize = 20;
-pub const FRAME: usize = WIDTH * HEIGHT * 3;
+pub const FRAME: usize = VideoResolution::Compact.frame_bytes();
 
 #[derive(Clone, Debug)]
 pub struct Clip {
@@ -29,7 +27,17 @@ pub struct Clip {
     pub license_url: String,
     pub page: String,
     pub seconds: f32,
+    thumbnail: Option<String>,
     url: String,
+    hd_url: Option<String>,
+    full_hd_url: Option<String>,
+    resolution: VideoResolution,
+}
+
+impl Clip {
+    pub fn thumbnail(&self) -> Option<Vec<u8>> {
+        request(self.thumbnail.as_deref()?, &[], 512 * 1024).ok()
+    }
 }
 
 fn plain(html: &str) -> String {
@@ -83,19 +91,21 @@ fn parse(data: &[u8]) -> Result<(Vec<Clip>, bool)> {
         {
             continue;
         }
-        let url = v["derivatives"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|d| {
-                d["type"]
-                    .as_str()
-                    .is_some_and(|s| s.starts_with("video/webm"))
-            })
-            .min_by_key(|d| d["height"].as_u64().unwrap_or(0).abs_diff(360))
-            .and_then(|d| d["src"].as_str())
-            .or_else(|| v["url"].as_str())
-            .unwrap_or("");
+        let derivative = |height| {
+            v["derivatives"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|d| {
+                    d["type"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("video/webm"))
+                })
+                .min_by_key(|d| d["height"].as_u64().unwrap_or(0).abs_diff(height))
+                .and_then(|d| d["src"].as_str())
+                .filter(|url| url.starts_with("https://upload.wikimedia.org/"))
+        };
+        let url = derivative(360).or_else(|| v["url"].as_str()).unwrap_or("");
         let source = v["descriptionurl"].as_str().unwrap_or("");
         let seconds = v["duration"].as_f64().unwrap_or_default() as f32;
         if !url.starts_with("https://upload.wikimedia.org/")
@@ -115,7 +125,17 @@ fn parse(data: &[u8]) -> Result<(Vec<Clip>, bool)> {
             license_url: link,
             page: source.into(),
             seconds,
+            thumbnail: v["thumburl"]
+                .as_str()
+                .filter(|url| {
+                    url.starts_with("https://upload.wikimedia.org/")
+                        && *url != v["url"].as_str().unwrap_or("")
+                })
+                .map(str::to_owned),
             url: url.into(),
+            hd_url: derivative(720).map(str::to_owned),
+            full_hd_url: derivative(1080).map(str::to_owned),
+            resolution: VideoResolution::Compact,
         });
     }
     clips.sort_by(|a, b| a.seconds.total_cmp(&b.seconds));
@@ -185,6 +205,7 @@ pub fn search(query: &str, page: u32) -> Result<(Vec<Clip>, bool)> {
             ("gsrlimit", "20"),
             ("gsroffset", &page.saturating_mul(20).to_string()),
             ("prop", "videoinfo"),
+            ("viurlwidth", "250"),
             ("viprop", "url|size|extmetadata|derivatives"),
             ("viextmetadatafilter", "LicenseShortName|LicenseUrl|Artist"),
         ],
@@ -193,10 +214,41 @@ pub fn search(query: &str, page: u32) -> Result<(Vec<Clip>, bool)> {
 }
 
 const MAX_FRAMES: usize = 120;
-const PROJECT_BYTES: usize = 512 * 1024 * 1024;
+pub const PROJECT_BYTES: usize = 512 * 1024 * 1024;
 
-fn valid_size(bytes: usize) -> bool {
-    bytes.is_multiple_of(FRAME) && (1..=MAX_FRAMES).contains(&(bytes / FRAME))
+pub fn frame_limit(resolution: VideoResolution) -> usize {
+    MAX_FRAMES.min(PROJECT_BYTES / resolution.frame_bytes())
+}
+
+fn valid_size(bytes: usize, resolution: VideoResolution) -> bool {
+    let frame = resolution.frame_bytes();
+    bytes.is_multiple_of(frame) && (1..=frame_limit(resolution)).contains(&(bytes / frame))
+}
+
+// Only decoded video blobs may exceed the ordinary 64 MiB file limit.
+const MAX_RGB: usize = PROJECT_BYTES;
+
+fn put_rgb(dir: &Path, name: &str, data: &[u8]) -> Result<()> {
+    use std::io::Read;
+    let path = dir.join(name);
+    if path.exists() {
+        let mut file = std::fs::File::open(&path)?;
+        let mut buf = [0; 32768];
+        let mut matches = file.metadata()?.len() == data.len() as u64;
+        if matches {
+            for part in data.chunks(buf.len()) {
+                file.read_exact(&mut buf[..part.len()])?;
+                if part != &buf[..part.len()] {
+                    matches = false;
+                    break;
+                }
+            }
+        }
+        if matches {
+            return Ok(());
+        }
+    }
+    super::write_bounded(&path, data, MAX_RGB)
 }
 
 fn asset_name(pixels: &[u8]) -> String {
@@ -213,7 +265,7 @@ fn validate_timing(song: &Song) -> Result<()> {
         let Some(video) = &instrument.video else {
             continue;
         };
-        let frames = video.pixels.len() / FRAME;
+        let frames = video.frames();
         ensure!(
             (instrument.video_start as usize) < frames && instrument.video_end as usize <= frames,
             "Invalid clip bounds: {}",
@@ -239,7 +291,7 @@ pub(super) fn store(root: &Path, song: &mut Song) -> Result<()> {
     let mut total = 0;
     for video in song.instruments.iter_mut().filter_map(|i| i.video.as_mut()) {
         ensure!(
-            valid_size(video.pixels.len()),
+            valid_size(video.pixels.len(), video.resolution),
             "Invalid video frame count: {}",
             video.title
         );
@@ -247,7 +299,7 @@ pub(super) fn store(root: &Path, song: &mut Song) -> Result<()> {
         if written.insert(name.clone()) {
             total += video.pixels.len();
             ensure!(total <= PROJECT_BYTES, "Project videos exceed 512 MiB");
-            put_asset(&dir, &name, &video.pixels)?;
+            put_rgb(&dir, &name, &video.pixels)?;
         }
         video.path = format!("videos/{name}");
     }
@@ -271,13 +323,13 @@ pub(super) fn hydrate(root: &Path, song: &mut Song) -> Result<()> {
             ensure!(actual.starts_with(root), "Video points outside project");
             let length = usize::try_from(actual.metadata()?.len())?;
             ensure!(
-                valid_size(length),
+                valid_size(length, video.resolution),
                 "Invalid video frame count: {}",
                 file.display()
             );
             total += length;
             ensure!(total <= PROJECT_BYTES, "Project videos exceed 512 MiB");
-            let data = read(&actual)?;
+            let data = super::read_bounded(&actual, length)?;
             ensure!(
                 data.len() == length && asset_name(&data) == name,
                 "Video content changed: {}",
@@ -286,6 +338,10 @@ pub(super) fn hydrate(root: &Path, song: &mut Song) -> Result<()> {
             decoded.insert(name.into(), data.into());
         }
         video.pixels = decoded[name].clone();
+        ensure!(
+            valid_size(video.pixels.len(), video.resolution),
+            "Invalid video dimensions"
+        );
         video.path = file.to_str().context("Non-UTF8 project path")?.to_owned();
     }
     validate_timing(song)
@@ -310,6 +366,21 @@ pub fn load_clip(clip: &Clip) -> Result<(Video, Sample)> {
     load_in(&cache_dir()?, clip, || remote(clip))
 }
 
+pub fn load_clip_at(clip: &Clip, resolution: VideoResolution) -> Result<(Video, Sample)> {
+    let mut selected = clip.clone();
+    selected.resolution = resolution;
+    if resolution == VideoResolution::FullHd
+        && let Some(url) = selected.full_hd_url.take()
+    {
+        selected.url = url;
+    } else if resolution != VideoResolution::Compact
+        && let Some(url) = selected.hd_url.take()
+    {
+        selected.url = url;
+    }
+    load_clip(&selected)
+}
+
 fn media_url(clip: &Clip) -> Result<String> {
     if clip.url.starts_with("https://archive.org/metadata/") {
         archive::media_url(clip, &request(&clip.url, &[], 4 * 1024 * 1024)?)
@@ -321,14 +392,18 @@ fn media_url(clip: &Clip) -> Result<String> {
 fn remote(clip: &Clip) -> Result<Decoded> {
     let mut file = tempfile::NamedTempFile::new()?;
     file.write_all(&download(&media_url(clip)?)?)?;
-    decode(file.path())
+    decode(file.path(), clip.resolution)
 }
 
 pub fn load_local(path: &Path) -> Result<(Video, Sample)> {
-    local_in(&cache_dir()?, path)
+    load_local_at(path, VideoResolution::Compact)
 }
 
-fn local_in(dir: &Path, path: &Path) -> Result<(Video, Sample)> {
+pub fn load_local_at(path: &Path, resolution: VideoResolution) -> Result<(Video, Sample)> {
+    local_in(&cache_dir()?, path, resolution)
+}
+
+fn local_in(dir: &Path, path: &Path, resolution: VideoResolution) -> Result<(Video, Sample)> {
     let path = path.canonicalize()?;
     let meta = path.metadata()?;
     ensure!(meta.is_file(), "Select a video file");
@@ -343,20 +418,30 @@ fn local_in(dir: &Path, path: &Path) -> Result<(Video, Sample)> {
         license_url: String::new(),
         page: String::new(),
         seconds: 0.,
+        resolution,
+        hd_url: None,
+        full_hd_url: None,
+        thumbnail: None,
         url: format!("local:{path:?}:{}:{:?}", meta.len(), meta.modified()?),
     };
-    load_in(dir, &clip, || decode(&path))
+    load_in(dir, &clip, || decode(&path, resolution))
 }
 
-fn cached(dir: &Path, index: &Path) -> Option<Decoded> {
+fn cached(dir: &Path, index: &Path, resolution: VideoResolution) -> Option<Decoded> {
     let (name, audio, silent): (String, String, bool) =
         serde_json::from_slice(&read(index).ok()?).ok()?;
     if !valid_name(&name) || !super::is_asset(&audio) || !audio.ends_with(".wav") {
         return None;
     }
-    let pixels = read(&dir.join(&name)).ok()?;
+    let pixels = super::read_bounded(
+        &dir.join(&name),
+        resolution.frame_bytes() * frame_limit(resolution),
+    )
+    .ok()?;
     let wav = read(&dir.join(&audio)).ok()?;
-    (valid_size(pixels.len()) && asset_name(&pixels) == name && super::asset_name(&wav) == audio)
+    (valid_size(pixels.len(), resolution)
+        && asset_name(&pixels) == name
+        && super::asset_name(&wav) == audio)
         .then_some(Decoded {
             pixels,
             wav,
@@ -372,8 +457,14 @@ fn load_in(
     // Background-only lock prevents simultaneous previews of one URL downloading twice.
     static CACHE: Mutex<()> = Mutex::new(());
     let _guard = CACHE.lock().unwrap_or_else(|err| err.into_inner());
-    let index = dir.join("index").join(digest(clip.url.as_bytes()));
-    let hit = cached(dir, &index);
+    let resolution = clip.resolution;
+    let key = if resolution == VideoResolution::Compact {
+        digest(clip.url.as_bytes())
+    } else {
+        digest(format!("{}p:{}", resolution.size()[1], clip.url).as_bytes())
+    };
+    let index = dir.join("index").join(key);
+    let hit = cached(dir, &index, resolution);
     let save = hit.is_none();
     let Decoded {
         pixels,
@@ -383,21 +474,23 @@ fn load_in(
         Some(hit) => hit,
         None => on_miss()?,
     };
-    ensure!(valid_size(pixels.len()), "Invalid frame count");
+    ensure!(valid_size(pixels.len(), resolution), "Invalid frame count");
     let name = asset_name(&pixels);
     let audio = super::asset_name(&wav);
     let wav: Arc<[u8]> = wav.into();
     let (rate, pcm) = super::decode::audio(wav.clone())?;
     ensure!(
-        rate == RATE as u32 && pcm.len() == pixels.len() / FRAME * SAMPLES_PER_FRAME,
+        rate == RATE as u32
+            && pcm.len() == pixels.len() / resolution.frame_bytes() * SAMPLES_PER_FRAME,
         "Invalid video audio length"
     );
     if save {
-        put_asset(dir, &name, &pixels)?;
+        put_rgb(dir, &name, &pixels)?;
         put_asset(dir, &audio, &wav)?;
         write_atomic(&index, &serde_json::to_vec(&(&name, &audio, silent))?)?;
     }
     let video = Video {
+        resolution,
         title: clip.title.clone(),
         creator: clip.creator.clone(),
         license: clip.license.clone(),
@@ -463,9 +556,10 @@ fn input(path: &Path) -> Command {
     cmd
 }
 
-fn decode(path: &Path) -> Result<Decoded> {
+fn decode(path: &Path, resolution: VideoResolution) -> Result<Decoded> {
+    let [width, height] = resolution.size();
     let filter = format!(
-        "fps={FPS},scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease,pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2"
+        "fps={FPS},scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
     );
     let output = input(path)
         .args([
@@ -475,7 +569,7 @@ fn decode(path: &Path) -> Result<Decoded> {
             "-sn",
             "-dn",
             "-frames:v",
-            &MAX_FRAMES.to_string(),
+            &frame_limit(resolution).to_string(),
             "-vf",
             &filter,
             "-pix_fmt",
@@ -488,11 +582,11 @@ fn decode(path: &Path) -> Result<Decoded> {
         .output()
         .context("Install FFmpeg for clip playback (brew install ffmpeg)")?;
     ensure!(
-        output.status.success() && valid_size(output.stdout.len()),
+        output.status.success() && valid_size(output.stdout.len(), resolution),
         "Could not decode this video. Try another clip."
     );
     let pixels = output.stdout;
-    let frames = pixels.len() / FRAME;
+    let frames = pixels.len() / resolution.frame_bytes();
     // Drive exact audio length from emitted frames, independent of container duration.
     let audio = tempfile::NamedTempFile::new()?;
     let samples = frames * SAMPLES_PER_FRAME;
@@ -543,6 +637,15 @@ mod tests {
             parse(v.to_string().as_bytes()).unwrap().0[0].creator,
             "A & B"
         );
+        for (url, expected) in [
+            ("https://upload.wikimedia.org/thumb/waves.jpg", true),
+            ("https://example.com/image.jpg", false),
+            ("https://upload.wikimedia.org/waves.webm", false),
+        ] {
+            v["query"]["pages"]["1"]["videoinfo"][0]["thumburl"] = url.into();
+            let clips = parse(v.to_string().as_bytes()).unwrap().0;
+            assert_eq!(clips[0].thumbnail.as_deref(), expected.then_some(url));
+        }
         v["query"]["pages"]["1"]["videoinfo"][0]["extmetadata"]["LicenseUrl"]["value"] =
             "https://example.com".into();
         assert!(parse(v.to_string().as_bytes()).unwrap().0.is_empty());
@@ -577,6 +680,7 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let mut song = Song::default();
         song.instruments[0].video = Some(Video {
+            resolution: VideoResolution::Compact,
             title: "Clip".into(),
             creator: "Maker".into(),
             license: "CC BY".into(),
@@ -632,10 +736,71 @@ mod tests {
                 .to_string()
                 .contains("Missing video")
         );
-        assert!(!valid_size(0));
-        assert!(!valid_size(FRAME - 1));
-        assert!(valid_size(FRAME * 120));
-        assert!(!valid_size(FRAME * 121));
+        assert_eq!(frame_limit(VideoResolution::FullHd), 86);
+        assert!(!valid_size(
+            VideoResolution::FullHd.frame_bytes() * 87,
+            VideoResolution::FullHd
+        ));
+        assert!(!valid_size(0, VideoResolution::Compact));
+        assert!(!valid_size(FRAME - 1, VideoResolution::Compact));
+        assert!(valid_size(FRAME * 120, VideoResolution::Compact));
+        assert!(!valid_size(FRAME * 121, VideoResolution::Compact));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Uses FFmpeg and a temporary HD clip"]
+    fn hd_cache_and_project() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("hd.mkv");
+        ensure!(
+            ffmpeg()
+                .args([
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=s=1280x720:r=20:d=1.3",
+                    "-c:v",
+                    "ffv1"
+                ])
+                .arg(&path)
+                .status()?
+                .success(),
+            "Cannot generate HD video"
+        );
+        let mut song = Song::blank();
+        for (i, resolution) in [
+            VideoResolution::Compact,
+            VideoResolution::Standard,
+            VideoResolution::Hd,
+            VideoResolution::FullHd,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (clip, audio) = local_in(tmp.path(), &path, resolution)?;
+            assert_eq!(clip.frames(), 26);
+            assert_eq!(clip.pixels.len(), 26 * resolution.frame_bytes());
+            assert_eq!(audio.pcm.len(), 26 * SAMPLES_PER_FRAME);
+            let inst = &mut song.instruments[i];
+            inst.kind = engine::Kind::Video;
+            inst.video = Some(clip);
+            inst.sample = Some(audio);
+        }
+        let hd = song.instruments[2].video.as_ref().unwrap();
+        assert!(hd.pixels.len() > crate::MAX_FILE);
+        let cached = local_in(tmp.path(), &path, VideoResolution::Hd)?;
+        assert_eq!(cached.0.path, hd.path);
+        let project = tmp.path().join("project/song.json");
+        crate::save(&project, &song)?;
+        let restored = crate::load(&project)?;
+        for (a, b) in restored.instruments.iter().zip(&song.instruments).take(4) {
+            let a = a.video.as_ref().unwrap();
+            let b = b.video.as_ref().unwrap();
+            assert_eq!(a.resolution, b.resolution);
+            assert_eq!(a.frames(), 26);
+            assert!(a.pixels == b.pixels);
+        }
         Ok(())
     }
 
@@ -664,7 +829,7 @@ mod tests {
                 "Cannot make clip"
             );
             assert_eq!(sound::probe(&file)?, audio_length != "0");
-            let (video, audio) = local_in(tmp.path(), &file)?;
+            let (video, audio) = local_in(tmp.path(), &file, VideoResolution::Compact)?;
             assert_eq!(video.pixels.len(), FRAME * 5);
             assert_eq!(audio.rate, 48000);
             assert_eq!(audio.pcm.len(), 12000);

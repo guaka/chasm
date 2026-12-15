@@ -29,8 +29,20 @@ impl App {
             Ok(path) => app.restore(path),
             Err(e) => app.status = format!("Session storage unavailable: {e:#}"),
         }
+        if let Some(path) = app.session_settings_path() {
+            match settings::Settings::load(&path) {
+                Ok(settings) => app.settings = settings,
+                Err(e) => app.status = format!("Could not restore settings · {e}"),
+            }
+        }
         app.start_input();
         app
+    }
+    pub(super) fn session_settings_path(&self) -> Option<PathBuf> {
+        self.session
+            .path
+            .as_ref()
+            .map(|p| p.with_file_name("settings.json"))
     }
     fn restore(&mut self, path: PathBuf) {
         match library::load_session(&path) {

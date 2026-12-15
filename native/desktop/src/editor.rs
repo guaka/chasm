@@ -201,7 +201,14 @@ impl Cursor {
         self.scroll = true;
     }
 }
-fn note_name(n: Option<u8>) -> String {
+pub(super) fn effect_name(fx: u8) -> String {
+    match fx {
+        RETRIG | LOCAL_LOOP | MIDI_MACRO | SPECIAL => format!(" {}", char::from(fx)),
+        _ => format!("{fx:02X}"),
+    }
+}
+
+pub(super) fn note_name(n: Option<u8>) -> String {
     match n {
         None => "...".into(),
         Some(OFF) => "===".into(),
@@ -214,6 +221,29 @@ fn note_name(n: Option<u8>) -> String {
         ),
     }
 }
+const BLOCK_PREFIX: &str = "Chasm pattern v1\n";
+
+fn read_block(text: &str) -> Option<Vec<Vec<Cell>>> {
+    if text.len() > 4 * 1024 * 1024 {
+        return None;
+    }
+    let block: Vec<Vec<Cell>> = serde_json::from_str(text.strip_prefix(BLOCK_PREFIX)?).ok()?;
+    let width = block.first()?.len();
+    (block.len() <= 256
+        && (1..=MAX_TRACKS).contains(&width)
+        && block.iter().all(|row| {
+            row.len() == width
+                && row.iter().all(|c| {
+                    c.volume < 128
+                        && c.note
+                            .into_iter()
+                            .chain(c.extra_notes.into_iter().flatten())
+                            .all(|n| n <= OFF)
+                })
+        }))
+    .then_some(block)
+}
+
 impl App {
     pub fn keys(&mut self, ctx: &Context) {
         let now = ctx.input(|i| i.time);
@@ -226,12 +256,21 @@ impl App {
                     self.cursor.held = None;
                     self.edit(Key::Plus, false, false);
                 }
-                Event::Copy if self.view == View::Pattern => self.copy(),
+                Event::Copy if self.view == View::Pattern => self.copy(ctx),
                 Event::Cut if self.view == View::Pattern => {
-                    self.copy();
+                    self.copy(ctx);
                     self.erase();
                 }
-                Event::Paste(_) if self.view == View::Pattern => self.paste(),
+                Event::Paste(text) if self.view == View::Pattern => {
+                    if text.is_empty() {
+                        self.paste();
+                    } else if let Some(block) = read_block(&text) {
+                        self.clip = block;
+                        self.paste();
+                    } else {
+                        self.status = "Clipboard contains no Chasm pattern cells".into();
+                    }
+                }
                 Event::Key {
                     key,
                     modifiers: m,
@@ -280,8 +319,12 @@ impl App {
                         )
                     {
                         match key {
+                            Key::C if self.view == View::Pattern && !repeat => self.copy(ctx),
+                            Key::V if self.view == View::Pattern && !repeat => self.paste(),
                             Key::Z => self.undo(),
-                            Key::S => self.file("Save"),
+                            Key::S if !repeat => {
+                                self.file(if m.shift { "Save As" } else { "Save" })
+                            }
                             Key::O => self.file("Open"),
                             Key::N => self.file("New"),
                             _ => {}
@@ -434,29 +477,37 @@ impl App {
         };
     }
 
-    fn copy(&mut self) {
+    fn copy(&mut self, ctx: &Context) {
+        self.cursor.held = None;
         let (a, b, c, d) = self.cursor.bounds();
         self.clip = self.song.patterns[self.pattern].rows[a..=b]
             .iter()
             .map(|r| r[c..=d].to_vec())
             .collect();
+        ctx.copy_text(format!(
+            "{BLOCK_PREFIX}{}",
+            serde_json::to_string(&self.clip).unwrap()
+        ));
         self.status = format!("Copied {} × {} cells", b - a + 1, d - c + 1);
     }
     fn paste(&mut self) {
         if self.clip.is_empty() {
             return;
         }
+        self.cursor.held = None;
+        self.cursor.digit = None;
+        let (row, _, first, _) = self.cursor.bounds();
         self.remember();
         let pattern = &mut self.song.patterns[self.pattern];
         // Resolve once before overwriting any of the destination's notes.
-        let lanes: Vec<_> = (self.cursor.ch..self.song.tracks.len())
+        let lanes: Vec<_> = (first..self.song.tracks.len())
             .take(self.clip[0].len())
             .map(|ch| Lane::new(pattern, ch, 0.))
             .collect();
-        for (r, data) in (self.cursor.row..pattern.rows.len()).zip(&self.clip) {
-            for (ch, src) in (self.cursor.ch..self.song.tracks.len()).zip(data) {
+        for (r, data) in (row..pattern.rows.len()).zip(&self.clip) {
+            for (ch, src) in (first..self.song.tracks.len()).zip(data) {
                 if r < pattern.track_length(ch) {
-                    let lane = &lanes[ch - self.cursor.ch];
+                    let lane = &lanes[ch - first];
                     let mut cell = *src;
                     // Preserve existing sound assignments on mixed legacy tracks.
                     cell.instrument = lane.instrument_for(&pattern.rows[r][ch], ch);
@@ -465,6 +516,11 @@ impl App {
                 }
             }
         }
+        self.status = format!(
+            "Pasted {} × {} cells",
+            self.clip.len().min(pattern.rows.len() - row),
+            lanes.len()
+        );
         self.change();
     }
     fn erase(&mut self) {
@@ -530,9 +586,14 @@ impl App {
         }
         let (row, ch, field) = (c.row, c.ch, c.field);
         let mut cell = self.song.patterns[self.pattern].rows[row][ch];
-        let command = field == 3 && matches!(key, Q | L);
+        let command = field == 3 && matches!(key, Q | L | Z | S);
         if command {
-            cell.fx = if key == Q { RETRIG } else { LOCAL_LOOP };
+            cell.fx = match key {
+                Q => RETRIG,
+                Z => MIDI_MACRO,
+                S => SPECIAL,
+                _ => LOCAL_LOOP,
+            };
             cell.value = 0;
         } else if matches!(field, 3 | 4) && key == Period {
             cell.fx = 0;
@@ -587,13 +648,48 @@ impl App {
         if command {
             self.cursor.field = 4;
         } else {
-            if field == 4 && matches!(cell.fx, RETRIG | LOCAL_LOOP) {
+            if field == 4 && matches!(cell.fx, RETRIG | LOCAL_LOOP | MIDI_MACRO | SPECIAL) {
                 self.cursor.field = 3;
             }
             self.cursor.row = (row + self.step) % (last + 1);
         }
         self.change();
     }
+    pub(super) fn add_track_button(&mut self, ui: &mut Ui) -> bool {
+        let limit = self.song.track_limit();
+        if ui
+            .add_enabled(limit.is_none(), Button::new("+ Track"))
+            .on_hover_text("Add an empty track to every pattern. Choose its sound in F2.")
+            .on_disabled_hover_text(limit.unwrap_or_default())
+            .clicked()
+        {
+            self.add_track();
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn add_track(&mut self) {
+        if self.song.track_limit().is_some() {
+            return;
+        }
+        self.remember();
+        let ch = self.song.add_track().expect("checked track capacity");
+        self.cursor = Cursor {
+            ch,
+            row: self
+                .cursor
+                .row
+                .min(self.song.patterns[self.pattern].length() - 1),
+            scroll: true,
+            ..Default::default()
+        };
+        self.mixer_track = ch;
+        self.master_rack = false;
+        self.status = format!("Added track {ch:02X} · Choose a sound in F2");
+        self.change();
+    }
+
     pub fn grid(&mut self, ui: &mut Ui) {
         let pos = self.player.position();
         if let Some((p, _)) = pos
@@ -618,6 +714,7 @@ impl App {
                 self.follow = false;
             }
             self.new_pattern_button(ui);
+            self.add_track_button(ui);
             let ch = self.cursor.ch;
             let mut n = self.song.patterns[self.pattern].length();
             let mut len = self.song.patterns[self.pattern].track_lengths[ch];
@@ -641,7 +738,7 @@ impl App {
             ui.add(DragValue::new(&mut self.step).range(0..=16));
             ui.checkbox(&mut self.follow, "Follow");
             if ui.small_button("Copy").clicked() {
-                self.copy();
+                self.copy(ui.ctx());
             }
             if ui.small_button("Paste").clicked() {
                 self.paste();
@@ -815,11 +912,7 @@ impl App {
                             } else {
                                 match k {
                                     2 => format!("{:02X}", cell.volume),
-                                    3 => match cell.fx {
-                                        RETRIG => " Q".into(),
-                                        LOCAL_LOOP => " L".into(),
-                                        _ => format!("{:02X}", cell.fx),
-                                    },
+                                    3 => effect_name(cell.fx),
                                     _ => format!("{:02X}", cell.value),
                                 }
                             };
@@ -841,6 +934,9 @@ impl App {
                 for (ch, t) in self.song.tracks.iter_mut().enumerate() {
                     let lane = &lanes[ch];
                     let x = origin.x + lane.left;
+                    let column =
+                        Rect::from_min_max(pos2(x, head), pos2(x + lane.width, rect.bottom()));
+                    self.picture_drop.track(ui, ch, column);
                     paint.vline(
                         x - 1.,
                         head..=rect.bottom(),
@@ -977,6 +1073,116 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "Opens the default audio device"]
+    fn clipboard_rectangle_round_trip() {
+        let ctx = Context::default();
+        let mut app = App::new(&ctx);
+        app.replace(Song::blank(), None);
+        app.song.patterns[0].rows[1][0].note = Some(36);
+        app.song.patterns[0].rows[2][1].fx = b'Z';
+        app.song.patterns[0].rows[2][1].value = 0x40;
+        app.cursor.anchor = Some((1, 0));
+        app.cursor.row = 2;
+        app.cursor.ch = 1;
+        let output = ctx.run(
+            RawInput {
+                events: vec![Event::Copy],
+                ..Default::default()
+            },
+            |ctx| app.keys(ctx),
+        );
+        let text = output
+            .platform_output
+            .commands
+            .into_iter()
+            .find_map(|op| {
+                if let egui::OutputCommand::CopyText(t) = op {
+                    Some(t)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        app.clip.clear();
+        app.cursor.anchor = Some((6, 2));
+        app.cursor.row = 7;
+        app.cursor.ch = 3;
+        let _ = ctx.run(
+            RawInput {
+                events: vec![Event::Paste(text.clone())],
+                ..Default::default()
+            },
+            |ctx| app.keys(ctx),
+        );
+        let rows = &app.song.patterns[0].rows;
+        assert_eq!(rows[6][2].note, Some(36));
+        assert_eq!((rows[7][3].fx, rows[7][3].value), (b'Z', 0x40));
+        app.undo();
+        assert_eq!(app.song.patterns[0].rows[6][2].note, None);
+    }
+
+    #[test]
+    #[ignore = "Opens the default audio device"]
+    fn add_track_from_pattern_and_mixer() {
+        let ctx = Context::default();
+        let mut app = App::new(&ctx);
+        for view in [View::Pattern, View::Mixer] {
+            app.view = view;
+            app.master_rack = true;
+            let n = app.song.tracks.len();
+            let frame = |app: &mut App, events| {
+                ctx.run(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1150., 650.))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        CentralPanel::default().show(ctx, |ui| match view {
+                            View::Pattern => app.grid(ui),
+                            _ => app.mixer(ui),
+                        });
+                    },
+                )
+            };
+            let pos = frame(&mut app, vec![])
+                .shapes
+                .into_iter()
+                .find_map(|s| match s.shape {
+                    epaint::Shape::Text(t) if t.galley.text() == "+ Track" => {
+                        Some(t.pos + vec2(3., 3.))
+                    }
+                    _ => None,
+                })
+                .expect("visible + Track button");
+            for pressed in [true, false] {
+                frame(
+                    &mut app,
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+            assert_eq!(app.song.tracks.len(), n + 1);
+            assert_eq!(
+                (app.cursor.ch, app.mixer_track, app.track_sound()),
+                (n, n, n)
+            );
+            assert!(!app.master_rack);
+            assert!(app.dirty);
+            app.undo();
+            assert_eq!(app.song.tracks.len(), n);
+            assert!(app.cursor.ch < n && app.mixer_track < n);
+        }
+    }
+
     fn press(key: Key) -> Event {
         Event::Key {
             key,
@@ -1025,6 +1231,7 @@ mod tests {
             assert_eq!(app.song.patterns[0].rows[r][0].note, None);
         }
         let original = Cell {
+            it: None,
             primary_only: false,
             note: Some(51),
             extra_notes: [None; 3],
@@ -1196,7 +1403,7 @@ mod tests {
         let chord = app.song.patterns[0].rows[0][0];
         assert_eq!(chord.note, Some(48));
         assert_eq!(chord.extra_notes, [Some(52), Some(55), Some(59)]);
-        app.copy();
+        app.copy(&Context::default());
         app.edit(Key::Tab, false, false);
         app.paste();
         assert_eq!(app.song.patterns[0].rows[0][1].instrument, 1);

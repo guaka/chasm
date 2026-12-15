@@ -7,8 +7,19 @@ pub(super) fn visible(song: &Song, layer: &VideoLayer, solo: bool) -> bool {
 
 fn source_menu(ui: &mut Ui, song: &Song, ch: usize, source: &mut Option<LayerSource>) {
     ui.selectable_value(source, None, "Off");
+    if song.tracks[ch].picture.is_some() {
+        ui.selectable_value(source, Some(LayerSource::Picture), "Picture");
+    }
     if video_track(song, ch) {
-        ui.selectable_value(source, Some(LayerSource::Instrument), "Track clip");
+        ui.selectable_value(
+            source,
+            Some(LayerSource::Instrument),
+            if song.instruments[ch].camera.is_some() {
+                "Camera"
+            } else {
+                "Track clip"
+            },
+        );
         for (id, instrument) in song.instruments.iter().enumerate() {
             if id != ch && instrument.kind == Kind::Video && instrument.video.is_some() {
                 let clip = LayerSource::Clip(id);
@@ -49,6 +60,7 @@ impl App {
         ui.ctx().request_repaint_after(Duration::from_millis(16));
         ui.horizontal(|ui| {
             ui.heading("Visual mixer");
+            self.cast_controls(ui);
             ui.separator();
             if ui
                 .button(if self.visuals.hide_layers {
@@ -62,10 +74,27 @@ impl App {
             }
             if ui
                 .button("Fullscreen")
-                .on_hover_text("Double-click the preview · Esc to exit")
+                .on_hover_text(
+                    "Double-click an object in fullscreen to change its look · Esc to exit",
+                )
                 .clicked()
             {
                 self.enter_presentation(ui.ctx(), View::Visuals);
+            }
+            ui.spacing_mut().slider_width = 72.;
+            let mut camera = self.song.camera_motion;
+            let response = ui
+                .add(Slider::new(&mut camera, 0.0..=1.).text("Camera"))
+                .on_hover_text(
+                    "Shared beat-synced dolly and parallax. Pinned layers stay in place.",
+                );
+            if response.drag_started() || (response.changed() && !response.dragged()) {
+                self.remember();
+            }
+            if response.changed() {
+                self.song.camera_motion = camera;
+                self.dirty = true;
+                self.revision += 1;
             }
             if self.visuals.hide_layers {
                 return;
@@ -95,6 +124,21 @@ impl App {
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().slider_width = 72.;
+                let mut gravity = self.song.gravity;
+                let pull = ui
+                    .add(Slider::new(&mut gravity, 0.0..=1.).text("Gravity"))
+                    .on_hover_text(
+                        "Pull glowing particles down as they travel. Zero removes the particles.",
+                    );
+                if pull.drag_started() || (pull.changed() && !pull.dragged()) {
+                    self.remember();
+                }
+                if pull.changed() {
+                    self.song.gravity = gravity;
+                    self.dirty = true;
+                    self.revision += 1;
+                }
                 let mut depth = self.song.scene_depth;
                 let slider = ui.add(Slider::new(&mut depth, 0.0..=1.).text("3D depth"));
                 if slider.drag_started() || (slider.changed() && !slider.dragged()) {
@@ -109,6 +153,10 @@ impl App {
         });
         ui.add_space(6.);
         if self.visuals.hide_layers {
+            label(
+                ui,
+                "Click to ripple · Drag to pull · Shift-drag to move or resize the selected layer",
+            );
             self.stage_canvas(ui, ui.available_rect_before_wrap(), false);
             return;
         }
@@ -182,6 +230,7 @@ impl App {
                         Color32::from_rgb(20, 24, 31)
                     };
                     ui.painter().rect_filled(rect, 4., bg);
+                    self.picture_drop.track(ui, ch, rect);
                     let mut edited = false;
                     ui.push_id(ch, |ui| {
                         ui.horizontal(|ui| {
@@ -216,15 +265,27 @@ impl App {
                                     .on_hover_text("Enable this track’s visual layer")
                                     .clicked()
                                 {
-                                    source = Some(if video_track(&self.song, ch) {
+                                    source = Some(if self.song.tracks[ch].picture.is_some() {
+                                        LayerSource::Picture
+                                    } else if video_track(&self.song, ch) {
                                         LayerSource::Instrument
                                     } else {
                                         LayerSource::Orbit
                                     });
                                 }
                             }
-                            let title = current
-                                .map_or_else(|| "Off".into(), |s| source_name(s, &self.song));
+                            let title = current.map_or_else(
+                                || "Off".into(),
+                                |s| {
+                                    if s == LayerSource::Instrument
+                                        && self.song.instruments[ch].camera.is_some()
+                                    {
+                                        "Camera".into()
+                                    } else {
+                                        source_name(s, &self.song)
+                                    }
+                                },
+                            );
                             ComboBox::from_id_salt("source")
                                 .width(widths[2])
                                 .truncate()
@@ -272,11 +333,51 @@ impl App {
         }
     }
 
+    pub(crate) fn randomize_visuals(&mut self, ctx: &Context, ch: usize, all: bool) {
+        if let Some(cast) = &mut self.cast {
+            cast.randomized((!all).then_some(ch));
+        }
+        self.visuals.start_fade(
+            &self.song,
+            (!all).then_some(ch),
+            ctx.input(|i| i.time),
+            self.player.visual_beats(),
+            self.player.position().is_some(),
+        );
+        self.remember();
+        if self.presentation.is_some() && !all {
+            randomize::in_place(&mut self.song, ch, &mut fastrand::Rng::new());
+        } else {
+            randomize::apply(&mut self.song, ch, all, &mut fastrand::Rng::new());
+        }
+        self.change();
+    }
+
     fn visual_rack(&mut self, ui: &mut Ui, ch: usize) {
         ui.colored_label(LIME, format!("{ch:02X}  {}", self.song.tracks[ch].name));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().button_padding = vec2(6., 4.);
+            for (name, all, hint) in [
+                (
+                    "Randomize",
+                    false,
+                    "New look for this track. Adds a layer if it is off.",
+                ),
+                (
+                    "Randomize all",
+                    true,
+                    "Add layers for tracks with notes in the song order and remix all layers. Keep clips, mutes and solos.",
+                ),
+            ] {
+                if ui.button(name).on_hover_text(hint).clicked() {
+                    self.randomize_visuals(ui.ctx(), ch, all);
+                }
+            }
+        });
         if !self.song.audible(ch) {
             label(ui, "Hidden by audio mute or solo");
         }
+        self.picture_controls(ui, ch);
         if video_track(&self.song, ch) && ui.button("Choose clip  F9").clicked() {
             self.browser_target = Some(ch);
             self.view = View::Video;
@@ -306,6 +407,12 @@ impl App {
                     self.change();
                 }
             });
+            let mut pinned = self.song.video_layers[index].pinned;
+            if ui.checkbox(&mut pinned,"Pin position").on_hover_text("Keep the layer in place while the music animates its shape. Dragging pins it here.").changed() {
+                self.remember();
+                self.song.video_layers[index].pinned=pinned;
+                self.change();
+            }
             ui.separator();
         } else {
             label(ui, "Choose a source in this row to add a layer.");

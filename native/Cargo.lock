@@ -590,12 +590,18 @@ name = "chasm-desktop"
 version = "0.5.0"
 dependencies = [
  "anyhow",
+ "cc",
  "chasm-audio",
  "chasm-engine",
  "chasm-library",
  "chasm-midi",
  "eframe",
  "egui-wgpu",
+ "fastrand",
+ "getrandom 0.4.4",
+ "glam",
+ "image",
+ "raw-window-handle",
  "rfd",
  "serde",
  "serde_json",
@@ -621,6 +627,7 @@ dependencies = [
  "chasm-engine",
  "dirs",
  "hound",
+ "image",
  "reqwest",
  "serde",
  "serde_json",
@@ -1866,6 +1873,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
