@@ -40,7 +40,7 @@ impl App {
                 self.cursor.ch = editor.track.min(self.song.tracks.len() - 1);
                 self.cursor.row = editor
                     .row
-                    .min(self.song.patterns[self.pattern].rows.len() - 1);
+                    .min(self.song.patterns[self.pattern].track_length(self.cursor.ch) - 1);
                 self.cursor.field = editor.field.min(4);
                 self.octave = editor.octave.min(8);
                 self.step = editor.step.min(16);

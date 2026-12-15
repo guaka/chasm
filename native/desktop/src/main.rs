@@ -28,6 +28,10 @@ fn panel() -> Frame {
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!("../Chasm.png"))
+                    .expect("embedded Chasm icon"),
+            )
             .with_inner_size([1280., 800.])
             .with_min_inner_size([950., 630.]),
         ..Default::default()
@@ -78,6 +82,7 @@ struct App {
     confirm: Option<&'static str>,
     session: session::Autosave,
     mixer_track: usize,
+    master_rack: bool,
 }
 impl App {
     fn new(ctx: &Context) -> Self {
@@ -126,6 +131,7 @@ impl App {
             confirm: None,
             session: Default::default(),
             mixer_track: 0,
+            master_rack: false,
         }
     }
     fn change(&mut self) {

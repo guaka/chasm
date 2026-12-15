@@ -177,6 +177,7 @@ struct Route {
     program: u8,
     instrument: usize,
     key: u8,
+    sounding: bool,
 }
 
 pub struct Sink {
@@ -290,7 +291,9 @@ impl Sink {
     }
 
     fn release(&mut self, track: usize, time: Deadline) {
-        if let Some(route) = self.routes[track].take() {
+        if let Some(route) = self.routes[track].take()
+            && route.sounding
+        {
             self.send(route.device, time, [0x80 | route.channel, route.key, 0]);
         }
     }
@@ -362,16 +365,36 @@ impl Sink {
         for d in self.clocks.into_iter().flatten() {
             self.send(d, time, [0xf8, 0, 0]);
         }
-        if tick.tick != 0 {
-            return;
-        }
-        let row = &song.patterns[tick.pattern].rows[tick.row];
-        for (ch, cell) in row.iter().enumerate().take(MAX_TRACKS) {
+        let rows = &song.patterns[tick.pattern].rows;
+        for (ch, track) in song.tracks.iter().enumerate() {
+            if tick.tick != 0 && tick.retriggers[ch].is_none() {
+                continue;
+            }
+            let cell = &rows[tick.track_rows[ch] as usize][ch];
             if !song.audible(ch) {
                 self.release(ch, time);
                 continue;
             }
             let old = self.routes[ch];
+            if let Some(level) = tick.retriggers[ch] {
+                if let Some(route) = old {
+                    let velocity = (level as f32 * (127. / 256.) * track.volume).round() as u8;
+                    if route.sounding {
+                        self.send(route.device, time, [0x80 | route.channel, route.key, 0]);
+                    }
+                    if let Some(active) = &mut self.routes[ch] {
+                        active.sounding = velocity > 0;
+                    }
+                    if velocity > 0 {
+                        self.send(
+                            route.device,
+                            time,
+                            [0x90 | route.channel, route.key, velocity],
+                        );
+                    }
+                }
+                continue;
+            }
             if cell.note.is_some() {
                 self.release(ch, time);
             }
@@ -398,14 +421,16 @@ impl Sink {
                     .clamp(0., 127.) as u8;
                 if volume > 0 {
                     self.send(device, time, [0x90 | channel, key, volume]);
-                    self.routes[ch] = Some(Route {
-                        device,
-                        channel,
-                        program: i.program,
-                        instrument: cell.instrument,
-                        key,
-                    });
                 }
+                // A zero-volume hit may become audible on a later Qxy tick.
+                self.routes[ch] = Some(Route {
+                    device,
+                    channel,
+                    program: i.program,
+                    instrument: cell.instrument,
+                    key,
+                    sounding: volume > 0,
+                });
             }
             if cell.fx >= 128 {
                 self.send(
@@ -427,6 +452,8 @@ mod tests {
             row,
             tick: 0,
             wrapped: false,
+            track_rows: [row as u8; MAX_TRACKS],
+            retriggers: [None; MAX_TRACKS],
         }
     }
     fn song() -> Song {
@@ -502,6 +529,104 @@ mod tests {
             [vec![0xc3, 36], vec![0x93, 60, 100], vec![0x83, 60, 0]]
         );
     }
+    // Drive the real transport at 125 BPM. One 24 PPQN tick is 960 frames.
+    fn sequence(song: &Song, ticks: usize) -> Vec<Vec<Vec<u8>>> {
+        let (mut sink, mut rx) = Sink::channel();
+        sink.begin_block(Duration::from_millis(10), 48000);
+        let mut transport = engine::Transport::new(None);
+        let mut events = Vec::new();
+        for frame in 0..ticks * 960 {
+            if let Some(tick) = transport.advance(song, 48000) {
+                sink.tick(frame, song, tick);
+                let mut payloads = Vec::new();
+                while let Ok(msg) = rx.pop() {
+                    if !msg.payload().is_empty() {
+                        assert_eq!(
+                            msg.time,
+                            sink.clock
+                                .add(sink.block, Duration::from_millis(events.len() as u64 * 20))
+                        );
+                        payloads.push(msg.payload().to_vec());
+                    }
+                }
+                events.push(payloads);
+            }
+        }
+        assert_eq!(events.len(), ticks);
+        events
+    }
+
+    #[test]
+    fn q72_halves_velocity_on_the_held_route_and_q00_continues_until_off() {
+        let mut s = song();
+        s.bpm = 125.;
+        s.ticks = 4;
+        s.tracks[0].volume = 0.8;
+        let rows = &mut s.patterns[0].rows;
+        rows[0][0].fx = engine::RETRIG;
+        rows[0][0].value = 0x72;
+        rows[1][0].fx = engine::RETRIG;
+        rows[1][0].instrument = 3; // no new note, so the existing MIDI route wins
+        rows[2][0].note = Some(engine::OFF);
+        rows[2][0].fx = engine::RETRIG;
+        let events = sequence(&s, 12);
+        assert_eq!(
+            events[0],
+            [vec![0xfa], vec![0xf8], vec![0xc2, 36], vec![0x92, 60, 80]]
+        );
+        for (tick, velocity) in [(2, 40), (4, 20), (6, 10)] {
+            assert_eq!(
+                events[tick],
+                [vec![0xf8], vec![0x82, 60, 0], vec![0x92, 60, velocity]]
+            );
+        }
+        assert_eq!(events[8], [vec![0xf8], vec![0x82, 60, 0]]);
+        for tick in [1, 3, 5, 7, 9, 10, 11] {
+            assert_eq!(events[tick], [vec![0xf8]]);
+        }
+    }
+
+    #[test]
+    fn rising_retrigger_can_start_from_silence_without_spurious_note_off() {
+        let mut s = song();
+        s.bpm = 125.;
+        s.midi_clock = false;
+        let cell = &mut s.patterns[0].rows[0][0];
+        cell.volume = 0;
+        cell.fx = engine::RETRIG;
+        cell.value = 0x91;
+        let events = sequence(&s, 3);
+        assert_eq!(events[0], [vec![0xc2, 36]]);
+        assert_eq!(events[1], [vec![0x92, 60, 2]]);
+        assert_eq!(events[2], [vec![0x82, 60, 0], vec![0x92, 60, 4]]);
+    }
+
+    #[test]
+    fn local_loop_repeats_notes_without_rewinding_other_tracks_or_cc() {
+        let mut s = song();
+        s.bpm = 125.;
+        s.ticks = 1;
+        s.midi_clock = false;
+        s.instruments[1].channel = 4;
+        let p = &mut s.patterns[0];
+        p.resize(6, 0, 3);
+        p.rows[0][0].fx = engine::LOCAL_LOOP;
+        p.rows[0][0].value = 0xb0;
+        p.rows[1][0].fx = engine::LOCAL_LOOP;
+        p.rows[1][0].value = 0xb1;
+        p.rows[1][0].note = Some(62);
+        p.rows[2][0].note = Some(64);
+        for (index, row) in p.rows.iter_mut().enumerate() {
+            row[1].fx = 128 + 74;
+            row[1].value = index as u8;
+        }
+        let events = sequence(&s, 6);
+        for (tick, key) in [60, 62, 60, 62, 64, 60].into_iter().enumerate() {
+            assert_eq!(events[tick][1], [0x92, key, 100]);
+            assert_eq!(events[tick][2], [0xb4, 74, tick as u8]);
+        }
+    }
+
     #[test]
     fn stop_invalidates_old_queue_before_restart() {
         let (mut sink, mut rx) = Sink::channel();

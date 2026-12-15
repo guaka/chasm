@@ -2,9 +2,41 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+mod effects;
 mod import;
+use effects::TrackClock;
+pub use effects::{LOCAL_LOOP, RETRIG};
 pub const MAX_TRACKS: usize = 16;
 pub const OFF: u8 = 128;
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MasterFx {
+    pub enabled: bool,
+    pub low_hz: f32,
+    pub high_hz: f32,
+    pub thresholds: [f32; 3],
+    pub ratio: f32,
+    pub attack_ms: f32,
+    pub release_ms: f32,
+    pub drive_db: f32,
+    pub ceiling_db: f32,
+}
+
+impl Default for MasterFx {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            low_hz: 160.,
+            high_hz: 3200.,
+            thresholds: [-18., -21., -24.],
+            ratio: 2.,
+            attack_ms: 15.,
+            release_ms: 120.,
+            drive_db: 0.,
+            ceiling_db: -0.3,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Song {
@@ -12,6 +44,8 @@ pub struct Song {
     pub bpm: f64,
     pub ticks: u8,
     pub master: f32,
+    #[serde(default)]
+    pub master_fx: MasterFx,
     pub midi_clock: bool,
     pub tracks: Vec<Track>,
     pub instruments: Vec<Instrument>,
@@ -21,11 +55,43 @@ pub struct Song {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Pattern {
+    /// None means the stored row count, as in older projects.
+    #[serde(default)]
+    pub master_rows: Option<usize>,
+    /// Zero follows the master. Longer lanes extend storage, not the song.
+    #[serde(default)]
+    pub track_lengths: [u16; MAX_TRACKS],
     pub rows: Vec<Vec<Cell>>,
 }
 impl Pattern {
+    pub fn length(&self) -> usize {
+        self.master_rows.unwrap_or(self.rows.len())
+    }
+    pub fn track_length(&self, ch: usize) -> usize {
+        match self.track_lengths[ch] {
+            0 => self.length(),
+            n => n as usize,
+        }
+    }
+    pub fn resize(&mut self, master: usize, track: usize, length: u16) {
+        self.master_rows = Some(master);
+        self.track_lengths[track] = length;
+        let size = master.max(*self.track_lengths.iter().max().unwrap() as usize);
+        let tracks = self.rows[0].len();
+        self.rows.resize_with(size, || {
+            (0..tracks)
+                .map(|instrument| Cell {
+                    instrument,
+                    ..Default::default()
+                })
+                .collect()
+        });
+    }
+
     pub fn new(rows: usize, tracks: usize) -> Self {
         Self {
+            master_rows: None,
+            track_lengths: [0; MAX_TRACKS],
             rows: vec![
                 (0..tracks)
                     .map(|instrument| Cell {
@@ -240,6 +306,7 @@ impl Song {
             bpm: 125.,
             ticks: 6,
             master: 0.75,
+            master_fx: MasterFx::default(),
             midi_clock: true,
             patterns: vec![Pattern::new(32, MAX_TRACKS)],
             order: vec![0],
@@ -271,6 +338,18 @@ impl Song {
         );
         let unit = |x: &f32| (0.0..=1.).contains(x);
         ensure!(unit(&self.master), "Invalid master level");
+        let fx = self.master_fx;
+        ensure!(
+            (40.0..=500.).contains(&fx.low_hz)
+                && (800.0..=12000.).contains(&fx.high_hz)
+                && fx.thresholds.iter().all(|t| (-60.0..=0.).contains(t))
+                && (1.0..=20.).contains(&fx.ratio)
+                && (0.1..=100.).contains(&fx.attack_ms)
+                && (10.0..=1000.).contains(&fx.release_ms)
+                && (0.0..=24.).contains(&fx.drive_db)
+                && (-12.0..=-0.1).contains(&fx.ceiling_db),
+            "Invalid master dynamics"
+        );
         for t in &self.tracks {
             ensure!(
                 t.effects.len() <= 4
@@ -312,6 +391,11 @@ impl Song {
         }
         for p in &self.patterns {
             ensure!((1..=256).contains(&p.rows.len()), "Invalid pattern length");
+            ensure!(
+                (1..=p.rows.len()).contains(&p.length())
+                    && p.track_lengths.iter().all(|&n| n as usize <= p.rows.len()),
+                "Invalid track lengths"
+            );
             for row in &p.rows {
                 ensure!(
                     row.len() == self.tracks.len()
@@ -387,6 +471,8 @@ pub struct Tick {
     pub row: usize,
     pub tick: u8,
     pub wrapped: bool,
+    pub track_rows: [u8; MAX_TRACKS],
+    pub retriggers: [Option<u16>; MAX_TRACKS],
 }
 pub struct Transport {
     pattern: Option<usize>,
@@ -395,6 +481,8 @@ pub struct Transport {
     tick: u8,
     phase: f64,
     first: bool,
+    tracks: [TrackClock; MAX_TRACKS],
+    last_pattern: Option<usize>,
 }
 impl Transport {
     pub fn new(pattern: Option<usize>) -> Self {
@@ -405,6 +493,8 @@ impl Transport {
             tick: 0,
             phase: 0.,
             first: true,
+            tracks: [TrackClock::default(); MAX_TRACKS],
+            last_pattern: None,
         }
     }
     /// Phase in BPM-samples preserves fractional ticks across live tempo edits.
@@ -429,7 +519,7 @@ impl Transport {
             self.tick = 0;
             self.row += 1;
         }
-        if self.row >= s.patterns[pattern].rows.len() {
+        if self.row >= s.patterns[pattern].length() {
             self.row = 0;
             self.tick = 0;
             if self.pattern.is_none() {
@@ -438,7 +528,25 @@ impl Transport {
             }
             wrapped = self.order == 0;
         }
+        let p = &s.patterns[pattern];
+        let mut track_rows = [0; MAX_TRACKS];
+        let mut retriggers = [None; MAX_TRACKS];
+        for (ch, clock) in self.tracks.iter_mut().enumerate().take(s.tracks.len()) {
+            if self.tick == 0 {
+                if self.last_pattern != Some(pattern) {
+                    clock.reset_position();
+                }
+                clock.begin_row(p.track_length(ch));
+            }
+            // A live resize may remove the current row between two ticks.
+            let r = clock.row.min(p.rows.len() - 1);
+            track_rows[ch] = r as u8;
+            retriggers[ch] = clock.tick(p.rows[r][ch], self.tick == 0);
+        }
+        self.last_pattern = Some(pattern);
         let t = Tick {
+            track_rows,
+            retriggers,
             pattern,
             row: self.row,
             tick: self.tick,

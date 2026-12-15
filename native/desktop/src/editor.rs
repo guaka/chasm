@@ -220,7 +220,8 @@ impl App {
     }
     fn edit(&mut self, key: Key, shift: bool, repeat: bool) {
         use Key::*;
-        let last = self.song.patterns[self.pattern].rows.len() - 1;
+        let pattern = &self.song.patterns[self.pattern];
+        let last = pattern.track_length(self.cursor.ch) - 1;
         let tracks = self.song.tracks.len();
         let c = &mut self.cursor;
         let old = c.ch;
@@ -249,6 +250,7 @@ impl App {
                     }
                 }
                 if c.ch != old {
+                    c.row = c.row.min(pattern.track_length(c.ch) - 1);
                     self.instrument = c.ch;
                 }
                 return;
@@ -277,7 +279,14 @@ impl App {
         }
         let (row, ch, field) = (c.row, c.ch, c.field);
         let mut cell = self.song.patterns[self.pattern].rows[row][ch];
-        if field == 0 && key == Period {
+        let command = field == 3 && matches!(key, Q | L);
+        if command {
+            cell.fx = if key == Q { RETRIG } else { LOCAL_LOOP };
+            cell.value = 0;
+        } else if field >= 3 && key == Period {
+            cell.fx = 0;
+            cell.value = 0;
+        } else if field == 0 && key == Period {
             cell.note = None;
         } else if field == 0 {
             let n = if key == Semicolon {
@@ -320,7 +329,14 @@ impl App {
         }
         self.song.patterns[self.pattern].rows[row][ch] = cell;
         self.cursor.select(false);
-        self.cursor.row = (row + self.step) % (last + 1);
+        if command {
+            self.cursor.field = 4;
+        } else {
+            if field == 4 && matches!(cell.fx, RETRIG | LOCAL_LOOP) {
+                self.cursor.field = 3;
+            }
+            self.cursor.row = (row + self.step) % (last + 1);
+        }
         self.change();
     }
     pub fn grid(&mut self, ui: &mut Ui) {
@@ -345,13 +361,20 @@ impl App {
                 self.cursor = Cursor::default();
                 self.follow = false;
             }
-            let mut n = self.song.patterns[self.pattern].rows.len();
+            let ch = self.cursor.ch;
+            let mut n = self.song.patterns[self.pattern].length();
+            let mut len = self.song.patterns[self.pattern].track_lengths[ch];
             label(ui, "ROWS");
-            if ui.add(DragValue::new(&mut n).range(1..=256)).changed() {
+            let resized = ui.add(DragValue::new(&mut n).range(1..=256)).changed();
+            label(ui, format!("TRK {ch:02X} LEN"));
+            let resized_track = ui.add(DragValue::new(&mut len).range(0..=256)
+                .custom_formatter(|n,_| if n == 0. { "Auto".into() } else { format!("{n:.0}") }))
+                .on_hover_text("0 follows pattern length. Set 1–256 rows to cycle independently across repeats.").changed();
+            if resized || resized_track {
                 self.remember();
-                let blank = Pattern::new(1, self.song.tracks.len()).rows.remove(0);
-                self.song.patterns[self.pattern].rows.resize(n, blank);
-                self.cursor.row = self.cursor.row.min(n - 1);
+                let p = &mut self.song.patterns[self.pattern];
+                p.resize(n, ch, len);
+                self.cursor.row = self.cursor.row.min(p.track_length(ch) - 1);
                 self.cursor.select(false);
                 self.change();
             }
@@ -371,7 +394,9 @@ impl App {
             }
         });
         ui.add_space(4.);
-        let rows = &self.song.patterns[self.pattern].rows;
+        let pattern = &self.song.patterns[self.pattern];
+        let rows = &pattern.rows;
+        let playheads: [usize; MAX_TRACKS] = std::array::from_fn(|ch| self.player.track_row(ch));
         let width = 42. + COL * self.song.tracks.len() as f32;
         let mut changed = false;
         ScrollArea::both()
@@ -400,10 +425,10 @@ impl App {
                     );
                     self.cursor.scroll = false;
                 } else if self.follow
-                    && let Some((p, r)) = pos
+                    && let Some((p, _)) = pos
                     && p == self.pattern
                 {
-                    let f = focus(r, self.cursor.ch);
+                    let f = focus(playheads[self.cursor.ch], self.cursor.ch);
                     if f.top() < head + 47. || f.bottom() > ui.clip_rect().bottom() {
                         ui.scroll_to_rect(f, Some(Align::Center));
                     }
@@ -422,18 +447,16 @@ impl App {
                         self.cursor
                             .select(response.dragged() || ui.input(|i| i.modifiers.shift));
                         self.cursor.scroll = false;
-                        self.cursor.row = row;
+                        self.cursor.row = row.min(pattern.track_length(ch) - 1);
                         self.cursor.ch = ch;
                         self.cursor.field = field;
-                        self.instrument = rows[row][ch].instrument;
+                        self.instrument = rows[self.cursor.row][ch].instrument;
                     }
                 }
                 for (r, row) in rows.iter().enumerate().take(last).skip(first) {
                     let y = origin.y + r as f32 * ROW;
                     let playing = pos == Some((self.pattern, r));
-                    let bg = if playing {
-                        Color32::from_rgb(50, 72, 48)
-                    } else if r % 4 == 0 {
+                    let bg = if r % 4 == 0 {
                         Color32::from_rgb(32, 39, 51)
                     } else if r % 2 == 0 {
                         Color32::from_rgb(21, 25, 32)
@@ -466,12 +489,24 @@ impl App {
                         if (a..=b).contains(&r) && (c..=d).contains(&ch) {
                             paint.rect_filled(f, 0., Color32::from_rgb(39, 62, 73));
                         }
+                        if r >= pattern.track_length(ch) {
+                            paint.rect_filled(f, 0., Color32::from_rgb(11, 14, 19));
+                            continue;
+                        }
+                        if pos.is_some_and(|(p, _)| p == self.pattern) && playheads[ch] == r {
+                            paint.rect_filled(f, 0., Color32::from_rgb(50, 72, 48));
+                            paint.vline(f.left() + 1., f.y_range(), Stroke::new(2.0_f32, LIME));
+                        }
                         let empty = cell.note.is_none() && cell.fx == 0;
                         let values = [
                             note_name(cell.note),
                             format!("{:02X}", cell.instrument),
                             format!("{:02X}", cell.volume),
-                            format!("{:02X}", cell.fx),
+                            match cell.fx {
+                                RETRIG => " Q".into(),
+                                LOCAL_LOOP => " L".into(),
+                                _ => format!("{:02X}", cell.fx),
+                            },
                             format!("{:02X}", cell.value),
                         ];
                         for k in 0..5 {
@@ -534,7 +569,15 @@ impl App {
                     paint.text(
                         pos2(x + 4., head + 12.),
                         Align2::LEFT_CENTER,
-                        format!("{ch:02X} {}", t.name.chars().take(9).collect::<String>()),
+                        if pattern.track_lengths[ch] == 0 {
+                            format!("{ch:02X} {}", t.name.chars().take(9).collect::<String>())
+                        } else {
+                            format!(
+                                "{ch:02X} {} ×{}",
+                                t.name.chars().take(4).collect::<String>(),
+                                pattern.track_length(ch)
+                            )
+                        },
                         FontId::monospace(13.),
                         if ch == self.cursor.ch {
                             LIME
@@ -673,5 +716,21 @@ mod tests {
         assert_eq!(app.cursor.digit, None);
         frame(&mut app, 1.4, vec![Event::Text("*".into())]);
         assert_eq!(app.octave, 4);
+        app.cursor.field = 3;
+        frame(
+            &mut app,
+            1.5,
+            vec![press(Key::Q), press(Key::Num7), press(Key::Num2)],
+        );
+        frame(
+            &mut app,
+            1.6,
+            vec![press(Key::L), press(Key::B), press(Key::Num3)],
+        );
+        for (row, fx, value) in [(3, RETRIG, 0x72), (6, LOCAL_LOOP, 0xb3)] {
+            let cell = app.song.patterns[0].rows[row][0];
+            assert_eq!((cell.fx, cell.value), (fx, value));
+        }
+        assert_eq!((app.cursor.row, app.cursor.field), (9, 3));
     }
 }

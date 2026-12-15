@@ -53,7 +53,23 @@ Track, instrument, row and pattern IDs are hexadecimal and start at 00. Type two
 | 05 | Slide to a new Acid note |
 | 06 | Accent strength, minimum 40 hex |
 | 07, 08 | Send levels A and B, 00–FF |
+| Q | Retrigger every y ticks with volume change x. Type Q72 directly in FX. |
+| L | B0 marks a track loop start. B1–BF repeat through this row 1–15 extra times. |
 | 80–FF | MIDI CC value, 00–7F. Subtract 80 hex from FX for the controller number. For example, CA controls CC 74. |
+
+### Retriggers and independent track cycles
+
+Type **Q72** in FX to retrigger every two ticks at half the previous volume. **Q02** keeps the level constant. **Q00** recalls the last nonzero Q parameter on that track. A new note starts the countdown, and Q on a blank row continues it. A zero interval retriggers every tick after the initial note. Note-off stops retriggers. Finished one-shot samples stay silent. Type **.** in FX to clear the command and value.
+
+The first digit uses [Schism’s volume table](https://github.com/schismtracker/schismtracker/blob/master/player/tables.c). On a 0–64 scale, 1–5 subtract 1, 2, 4, 8 or 16 and 9–D add the corresponding amount. 6, 7, E and F multiply by 10/16, 1/2, 3/2 and 2. 0 and 8 leave volume unchanged.
+
+Set **ROWS** to 16, select a track and set **TRK LEN** to 5. When row 00 returns, that track plays row 01, then row 02 on the next pass. Each track has its own green playhead. Enter 0 for Auto to follow ROWS. Longer tracks can span several repeats. Switching to a different pattern or restarting playback resets the cycles. Repeat the pattern in **F6** to include more passes in the WAV.
+
+For a finite loop, type **LB0** at its first row and **LB3** at its last row. Only that track repeats the section three extra times. The default start is row 00. This local command leaves Schism’s global SBx command reserved.
+
+### Master dynamics
+
+Open **F3 → Master FX**. Both sends return before the master fader. Enable the stereo-linked three-band compressor and drag the two crossover frequencies to choose the bands. Adjust each threshold while watching its gain reduction. All bands share ratio, attack and release. The maximizer adds drive and limits stereo sample peaks to the ceiling. It does not measure intersample peaks. Reset restores compressor bypass, zero drive and a −0.3 dB ceiling. Project files and autosave include these settings. WAV export uses the same processing as playback.
 
 ### Percussion tuning
 
@@ -79,7 +95,7 @@ The browser accepts WAV, FLAC, MP3 and Ogg Vorbis. Samples decode to mono. [Open
 
 ## Engine and verification
 
-The desktop crate sends versioned song data to the audio player as owned snapshots. The engine advances in audio samples with fractional phase at 24 ticks per beat. CPAL drives real-time rendering, with a monotonic fallback for MIDI only. The audio callback returns retired snapshots and previews to the UI through a bounded queue. A separate sender thread handles MIDI I/O. CoreMIDI uses Mach timestamps on macOS. Other platforms use timed midir sends. The fixed audio graph routes FunDSP and sampler voices through track inserts, two parallel returns and a stereo limiter. WAV export uses the same graph. Search, decoding, project loading and export run on background threads.
+The desktop crate sends versioned song data to the audio player as owned snapshots. The engine advances in audio samples with fractional phase at 24 ticks per beat. CPAL drives real-time rendering, with a monotonic fallback for MIDI only. The audio callback returns retired snapshots and previews to the UI through a bounded queue. A separate sender thread handles MIDI I/O. CoreMIDI uses Mach timestamps on macOS. Other platforms use timed midir sends. The fixed audio graph routes FunDSP and sampler voices through track inserts, two parallel returns, a three-band compressor and a stereo maximizer. WAV export uses the same graph. Search, decoding, project loading and export run on background threads.
 
 ```sh
 cargo fmt --all --check

@@ -94,7 +94,15 @@ fn legacy(v: &Value) -> Result<Song> {
                     u8::from_str_radix(vol, 16)
                         .map_or(64, |v| (v as f32 * 127. / 255.).round() as u8)
                 };
-                if let Ok(cc @ 0..=127) = field("fx", "fxCmd").parse::<u8>() {
+                let cmd = field("fx", "fxCmd");
+                if cmd.eq_ignore_ascii_case("Q") || cmd.eq_ignore_ascii_case("L") {
+                    c.fx = if cmd.eq_ignore_ascii_case("Q") {
+                        RETRIG
+                    } else {
+                        LOCAL_LOOP
+                    };
+                    c.value = u8::from_str_radix(field("fv", "fxVal"), 16).unwrap_or(0);
+                } else if let Ok(cc @ 0..=127) = cmd.parse::<u8>() {
                     c.fx = 128 + cc;
                     c.value = u8::from_str_radix(field("fv", "fxVal"), 16).unwrap_or(0);
                 }

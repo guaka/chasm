@@ -1,4 +1,5 @@
 //! CPAL playback and offline mixdown use the same sample-by-sample DSP graph.
+mod master;
 mod mixer;
 mod voice;
 use anyhow::{Context, Result, ensure};
@@ -32,7 +33,9 @@ enum Command {
 #[derive(Default)]
 struct Metrics {
     position: AtomicUsize,
+    rows: [AtomicUsize; engine::MAX_TRACKS],
     peak: AtomicU32,
+    reduction: [AtomicU32; 4],
     tracks: [AtomicU32; engine::MAX_TRACKS],
     errors: AtomicUsize,
 }
@@ -155,12 +158,14 @@ impl Runtime {
             .and_then(|t| t.advance(&self.song, self.rate))
         {
             self.midi.tick(frame, &self.song, tick);
+            self.mixer.tick(&self.song, tick);
             if tick.tick == 0 {
+                for (dest, row) in self.metrics.rows.iter().zip(tick.track_rows) {
+                    dest.store(row as usize, Relaxed);
+                }
                 self.metrics
                     .position
                     .store(1 + tick.pattern * 256 + tick.row, Relaxed);
-                self.mixer
-                    .row(&self.song, &self.song.patterns[tick.pattern].rows[tick.row]);
             }
         }
     }
@@ -195,6 +200,16 @@ impl Runtime {
             if channels > 2 {
                 out[2..].fill(T::from_sample(0.));
             }
+        }
+        for (meter, db) in self.metrics.reduction.iter().zip(self.mixer.reduction) {
+            meter.store(
+                if self.transport.is_some() {
+                    db.to_bits()
+                } else {
+                    0
+                },
+                Relaxed,
+            );
         }
         self.metrics.peak.store(peak.to_bits(), Relaxed);
         // Update once per block with instant attack and an exponential falloff.
@@ -349,6 +364,12 @@ impl Player {
             .checked_sub(1)
             .map(|p| (p / 256, p % 256))
     }
+    pub fn track_row(&self, ch: usize) -> usize {
+        self.metrics.rows[ch].load(Relaxed)
+    }
+    pub fn reduction(&self) -> [f32; 4] {
+        std::array::from_fn(|i| f32::from_bits(self.metrics.reduction[i].load(Relaxed)))
+    }
     pub fn meter(&self) -> f32 {
         f32::from_bits(self.metrics.peak.load(Relaxed))
     }
@@ -367,7 +388,7 @@ pub fn export(song: &Song, path: &Path) -> Result<()> {
     let frames = song
         .order
         .iter()
-        .map(|&i| song.patterns[i].rows.len())
+        .map(|&i| song.patterns[i].length())
         .sum::<usize>() as f64
         * song.ticks as f64
         * 2.5
@@ -399,8 +420,8 @@ pub fn export(song: &Song, path: &Path) -> Result<()> {
             if tick.wrapped {
                 tail = Some(RATE * 2 - 1);
                 mixer.release();
-            } else if tick.tick == 0 {
-                mixer.row(song, &song.patterns[tick.pattern].rows[tick.row]);
+            } else {
+                mixer.tick(song, tick);
             }
         }
         for x in mixer.render(song) {
@@ -453,6 +474,56 @@ mod tests {
         assert_eq!(player.position(), None);
         assert!(player.track_meter(0) < peak);
         assert!(out.iter().all(|&x| x == 0.));
+    }
+
+    #[test]
+    fn retriggers_match_export_and_stop_at_sample_end() {
+        let mut song = Song::blank();
+        song.bpm = 120.;
+        song.patterns[0].resize(1, 1, 5);
+        let mut pcm = vec![0.; 3000];
+        pcm[0] = 0.8;
+        song.instruments[0] = Instrument {
+            sample: Some(Sample {
+                pcm: pcm.into(),
+                rate: 48000,
+                ..Default::default()
+            }),
+            ..Instrument::preset(Kind::Sampler)
+        };
+        song.patterns[0].rows[0][0] = Cell {
+            note: Some(60),
+            volume: 127,
+            fx: engine::RETRIG,
+            value: 0x72,
+            ..Cell::default()
+        };
+        let (mut rt, mut player) = Runtime::new(song.clone(), 48000);
+        player.play(None);
+        let mut out = vec![0f32; 6000];
+        rt.fill(&mut out, 1, Duration::ZERO);
+        assert!(out[0] > 0.);
+        assert_eq!(out[2000], out[0] / 2.);
+        assert_eq!(out[4000], out[0] / 4.);
+        let path = std::env::temp_dir().join(format!("chasm-q-{}.wav", std::process::id()));
+        export(&song, &path).unwrap();
+        let mut reader = hound::WavReader::open(&path).unwrap();
+        assert_eq!(reader.duration(), 6000 + 96000);
+        let hits: Vec<_> = reader
+            .samples::<i16>()
+            .step_by(2)
+            .enumerate()
+            .filter_map(|(i, x)| (x.unwrap() != 0).then_some(i))
+            .collect();
+        assert_eq!(hits, [0, 2000, 4000]);
+        drop(reader);
+        std::fs::remove_file(path).unwrap();
+
+        song.instruments[0].sample.as_mut().unwrap().pcm = Arc::from([0.8]);
+        player.update(song);
+        player.play(None);
+        rt.fill(&mut out, 1, Duration::ZERO);
+        assert!(out[0] > 0. && out[1..].iter().all(|&x| x == 0.));
     }
 
     #[test]

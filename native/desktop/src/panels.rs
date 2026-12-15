@@ -274,7 +274,7 @@ impl App {
                         self.song.patterns.push(if duplicate {
                             p
                         } else {
-                            Pattern::new(p.rows.len(), self.song.tracks.len())
+                            Pattern::new(p.length(), self.song.tracks.len())
                         });
                         self.pattern = self.song.patterns.len() - 1;
                         self.cursor = Cursor::default();
@@ -300,7 +300,7 @@ impl App {
                         if ui
                             .selectable_label(
                                 n == self.pattern,
-                                format!("{n:02X} · {} rows", p.rows.len()),
+                                format!("{n:02X} · {} rows", p.length()),
                             )
                             .clicked()
                         {
@@ -382,6 +382,9 @@ pub fn help(ui: &mut Ui) {
  ("Home / End / Page Up / Page Down","Pattern start / end / jump 16 rows"),
  ("Cmd/Ctrl + C X V Z","Copy, cut, paste and undo tracker edits"),
  ("IN   VL   FX   VV","Enter two hex digits for instrument, velocity, effect and value"),
+ ("Qxy","Retrigger every y ticks. Q72 halves volume every 2 ticks. Q00 recalls the last setting."),
+ ("LB0 / LB1–LBF","Mark a local loop start / repeat that track section 1–15 extra times."),
+ ("TRK LEN","0 follows ROWS. Other lengths cycle across repeats of the same pattern."),
  ("01–04","Set insert wet amount in slots 1–4 (00–FF)"),
  ("05 / 06","Acid slide / accent"),
  ("07 / 08","Set delay / reverb send (00–FF)"),

@@ -145,7 +145,13 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 meter(ui, 100., self.player.meter());
                 changed |= bar(ui, 128., &mut self.song.master, Control::Volume);
-                label(ui, "MASTER   dB");
+                if ui
+                    .selectable_label(self.master_rack, "Master FX")
+                    .on_hover_text("Multiband compressor and maximizer")
+                    .clicked()
+                {
+                    self.master_rack = !self.master_rack;
+                }
             });
         });
         ui.add_space(6.);
@@ -159,11 +165,17 @@ impl App {
                 panel().show(ui, |ui| {
                     ui.set_width(232.);
                     ui.set_min_height(height - 26.);
-                    ScrollArea::vertical().id_salt("rack").show(ui, |ui| {
-                        ui.push_id(selected, |ui| {
-                            changed |= self.rack(ui, selected);
+                    ScrollArea::vertical()
+                        .id_salt(("rack", self.master_rack))
+                        .show(ui, |ui| {
+                            if self.master_rack {
+                                changed |= self.master_controls(ui);
+                            } else {
+                                ui.push_id(selected, |ui| {
+                                    changed |= self.rack(ui, selected);
+                                });
+                            }
                         });
-                    });
                 })
             });
         });
@@ -214,7 +226,7 @@ impl App {
             .show(ui, |ui| {
                 for (n, t) in self.song.tracks.iter_mut().enumerate() {
                     ui.push_id(n, |ui| {
-                        let active = n == *selected;
+                        let active = !self.master_rack && n == *selected;
                         let inactive = t.mute || (solo && !t.solo);
                         let bg = if active {
                             Color32::from_rgb(41, 57, 51)
@@ -248,6 +260,7 @@ impl App {
                                 .on_hover_text(&t.name)
                                 .clicked()
                             {
+                                self.master_rack = false;
                                 *selected = n;
                             }
                             edited |= toggle(ui, "M", &mut t.mute, PEACH, "Mute");
@@ -267,6 +280,7 @@ impl App {
                                 .on_hover_text("Edit inserts")
                                 .clicked()
                             {
+                                self.master_rack = false;
                                 *selected = n;
                             }
                         });
@@ -280,6 +294,91 @@ impl App {
 
         changed
     }
+    fn master_controls(&mut self, ui: &mut Ui) -> bool {
+        let fx = &mut self.song.master_fx;
+        let before = *fx;
+        let reduction = self.player.reduction();
+        ui.spacing_mut().slider_width = 88.;
+        ui.horizontal(|ui| {
+            ui.colored_label(LIME, "MASTER FX");
+            if ui.small_button("Reset").clicked() {
+                *fx = MasterFx::default();
+            }
+        });
+        label(ui, "Mix + returns → compressor → maximizer");
+        ui.separator();
+        ui.checkbox(&mut fx.enabled, "3-band compressor");
+        ui.add_enabled_ui(fx.enabled, |ui| {
+            label(ui, "CROSSOVERS  ·  Hz");
+            ui.horizontal(|ui| {
+                ui.add(
+                    DragValue::new(&mut fx.low_hz)
+                        .speed(1.)
+                        .range(40.0..=500.)
+                        .suffix(" Hz"),
+                );
+                ui.add(
+                    DragValue::new(&mut fx.high_hz)
+                        .speed(20.)
+                        .range(800.0..=12000.)
+                        .suffix(" Hz"),
+                );
+            });
+            ui.add_space(6.);
+            label(ui, "THRESHOLD  /  GAIN REDUCTION");
+            for (i, band) in ["Low", "Mid", "High"].into_iter().enumerate() {
+                ui.push_id(i, |ui| {
+                    ui.add(
+                        Slider::new(&mut fx.thresholds[i], -60.0..=0.)
+                            .fixed_decimals(1)
+                            .suffix(" dB")
+                            .text(band),
+                    );
+                    reduction_meter(ui, reduction[i]);
+                });
+            }
+            ui.add_space(6.);
+            ui.add(
+                Slider::new(&mut fx.ratio, 1.0..=20.)
+                    .fixed_decimals(1)
+                    .suffix(":1")
+                    .text("Ratio"),
+            );
+            ui.add(
+                Slider::new(&mut fx.attack_ms, 0.1..=100.)
+                    .logarithmic(true)
+                    .suffix(" ms")
+                    .text("Attack"),
+            );
+            ui.add(
+                Slider::new(&mut fx.release_ms, 10.0..=1000.)
+                    .logarithmic(true)
+                    .suffix(" ms")
+                    .text("Release"),
+            );
+        });
+        ui.separator();
+        ui.colored_label(AQUA, "MAXIMIZER");
+        ui.add(
+            Slider::new(&mut fx.drive_db, 0.0..=24.)
+                .fixed_decimals(1)
+                .suffix(" dB")
+                .text("Drive"),
+        );
+        ui.add(
+            Slider::new(&mut fx.ceiling_db, -12.0..=-0.1)
+                .fixed_decimals(1)
+                .suffix(" dB")
+                .text("Ceiling"),
+        );
+        reduction_meter(ui, reduction[3]);
+        label(
+            ui,
+            "Raise drive for loudness. The ceiling limits stereo sample peaks.",
+        );
+        *fx != before
+    }
+
     fn rack(&mut self, ui: &mut Ui, selected: usize) -> bool {
         let mut changed = false;
         let track = &mut self.song.tracks[selected];
@@ -358,7 +457,7 @@ impl App {
         label(ui, "ROUTING");
         ui.colored_label(AQUA, "A   Tempo delay");
         ui.colored_label(PEACH, "B   Room reverb");
-        label(ui, "Both returns feed the master limiter.");
+        label(ui, "Both returns feed Master FX.");
         ui.separator();
         label(
             ui,
@@ -367,4 +466,15 @@ impl App {
 
         changed
     }
+}
+
+fn reduction_meter(ui: &mut Ui, db: f32) {
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(vec2(130., 6.), Sense::hover());
+        ui.painter().rect_filled(r, 2., INK);
+        let mut bar = r;
+        bar.min.x = r.right() - r.width() * (db / 18.).clamp(0., 1.);
+        ui.painter().rect_filled(bar, 2., PEACH);
+        label(ui, format!("{:.1} dB", db));
+    });
 }

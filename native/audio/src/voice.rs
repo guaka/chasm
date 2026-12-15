@@ -63,6 +63,29 @@ impl Voice {
             .get_or_insert((self.age, self.amplitude, self.filter_level));
     }
 
+    pub fn retrigger(&mut self, bank: &[Instrument], volume: u16) {
+        // Completed one-shots and note-offs cannot be revived by Qxy.
+        let Some(id) = self.instrument else { return };
+        let Some(inst) = bank.get(id) else { return };
+        if self.release.is_some() || inst.kind == Kind::Midi {
+            return;
+        }
+        if inst.kind == Kind::Sampler {
+            // Schism rewinds the sample without resetting instrument envelopes.
+            self.sample_pos = 0.;
+        } else {
+            self.start(
+                Cell {
+                    note: Some(self.note as u8),
+                    instrument: id,
+                    ..Cell::default()
+                },
+                inst,
+            );
+        }
+        self.velocity = volume as f32 / 256.;
+    }
+
     pub fn start(&mut self, cell: Cell, inst: &Instrument) {
         let slide =
             cell.fx == 5 && inst.kind == Kind::Acid && self.instrument == Some(cell.instrument);

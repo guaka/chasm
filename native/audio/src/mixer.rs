@@ -1,4 +1,4 @@
-use crate::voice::Voice;
+use crate::{master::Master, voice::Voice};
 use engine::{Cell, FxKind, MAX_TRACKS, Song, Track};
 
 // An insert has a fixed memory budget. Taps older than 'valid' read as zero
@@ -133,7 +133,8 @@ pub(crate) struct Mixer {
     lanes: Vec<Lane>,
     aux: [Insert; 2],
     audible: [bool; MAX_TRACKS],
-    gain: f32,
+    master: Master,
+    pub reduction: [f32; 4],
     rate: f32,
 }
 
@@ -144,15 +145,18 @@ impl Mixer {
             lanes: (0..MAX_TRACKS).map(|_| Lane::new(rate)).collect(),
             aux: [Insert::new(rate), Insert::new(rate)],
             audible: [false; MAX_TRACKS],
-            gain: 1.,
+            master: Master::default(),
+            reduction: [0.; 4],
             rate: rate as f32,
         };
+        mixer.master.reset();
         mixer.update(song);
         mixer
     }
 
     pub fn reset(&mut self) {
-        self.gain = 1.;
+        self.master.reset();
+        self.reduction = [0.; 4];
         for lane in &mut self.lanes {
             lane.voice.instrument = None;
             lane.automation = [None; 6];
@@ -166,6 +170,7 @@ impl Mixer {
     }
 
     pub fn update(&mut self, song: &Song) {
+        self.master.update(&song.master_fx, self.rate);
         let solo = song.tracks.iter().any(|t| t.solo);
         for (index, lane) in self.lanes.iter_mut().enumerate() {
             self.audible[index] = song
@@ -178,10 +183,17 @@ impl Mixer {
         }
     }
 
-    pub fn row(&mut self, song: &Song, row: &[Cell]) {
-        for (i, (cell, lane)) in row.iter().zip(&mut self.lanes).enumerate() {
-            if self.audible[i] {
-                lane.row(*cell, song);
+    pub fn tick(&mut self, song: &Song, tick: engine::Tick) {
+        let rows = &song.patterns[tick.pattern].rows;
+        for (i, lane) in self.lanes.iter_mut().take(song.tracks.len()).enumerate() {
+            if !self.audible[i] {
+                continue;
+            }
+            if tick.tick == 0 {
+                lane.row(rows[tick.track_rows[i] as usize][i], song);
+            }
+            if let Some(volume) = tick.retriggers[i] {
+                lane.voice.retrigger(&song.instruments, volume);
             }
         }
     }
@@ -207,8 +219,6 @@ impl Mixer {
         let room = self.aux[1].process(sends[1], FxKind::Reverb, 1., song.bpm as f32);
         stereo[0] = (stereo[0] + delay + 0.8 * room) * song.master;
         stereo[1] = (stereo[1] + room + 0.8 * delay) * song.master;
-        let peak = stereo[0].abs().max(stereo[1].abs());
-        self.gain = (self.gain + (1. - self.gain) * 10. / self.rate).min(0.97 / peak.max(0.97));
-        stereo.map(|s| s * self.gain)
+        self.master.process(stereo, &mut self.reduction)
     }
 }

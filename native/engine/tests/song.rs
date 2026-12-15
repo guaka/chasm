@@ -103,3 +103,131 @@ fn filter_envelope_compatibility() {
     old.instruments[3].filter_env.sustain = 1.5;
     assert!(old.validate().is_err());
 }
+
+fn collect_ticks(song: &Song, pattern: Option<usize>, count: usize) -> Vec<Tick> {
+    song.validate().unwrap();
+    let mut transport = Transport::new(pattern);
+    (0..count * 4000)
+        .filter_map(|_| transport.advance(song, 48_000))
+        .take(count)
+        .collect()
+}
+
+#[test]
+fn qxy_counts_ticks_remembers_parameter_and_stops_at_note_off() {
+    let mut song = Song::blank();
+    song.ticks = 6;
+    let rows = &mut song.patterns[0].rows;
+    rows[0][0] = Cell {
+        note: Some(60),
+        volume: 127,
+        fx: RETRIG,
+        value: 0x72,
+        ..Cell::default()
+    };
+    rows[1][0].fx = RETRIG; // Q00 continues the countdown even on tick zero.
+    rows[2][0].fx = RETRIG;
+    rows[2][0].note = Some(OFF);
+    rows[3][0].fx = RETRIG;
+    rows[0][1].fx = RETRIG;
+    rows[0][1].value = 1; // No held note on the adjacent track.
+    let ticks = collect_ticks(&song, None, 24);
+    let hits: Vec<_> = ticks
+        .iter()
+        .filter_map(|t| {
+            assert_eq!(t.retriggers[1], None);
+            t.retriggers[0].map(|v| (t.row, t.tick, v))
+        })
+        .collect();
+    assert_eq!(
+        hits,
+        [(0, 2, 128), (0, 4, 64), (1, 0, 32), (1, 2, 16), (1, 4, 8)]
+    );
+}
+
+#[test]
+fn lb2_repeats_only_the_marked_track_twice() {
+    let mut song = Song::blank();
+    song.ticks = 3;
+    let rows = &mut song.patterns[0].rows;
+    rows[1][0].fx = LOCAL_LOOP;
+    rows[1][0].value = 0xb0;
+    rows[2][0].fx = LOCAL_LOOP;
+    rows[2][0].value = 0xb2;
+    let expected = [0, 1, 2, 1, 2, 1, 2, 3, 4];
+    let ticks = collect_ticks(&song, Some(0), expected.len() * 3);
+    for (n, tick) in ticks.iter().enumerate() {
+        assert_eq!(tick.row, n / 3);
+        assert_eq!(tick.track_rows[0], expected[n / 3]);
+        assert_eq!(tick.track_rows[1], tick.row as u8);
+    }
+}
+
+#[test]
+fn polymetric_tracks_keep_phase_until_pattern_changes() {
+    let mut song = Song::blank();
+    song.ticks = 1;
+    song.patterns[0].resize(4, 0, 3);
+    song.patterns[0].resize(4, 1, 5);
+    song.patterns.push(song.patterns[0].clone());
+    song.order = vec![0, 0, 1];
+    let ticks = collect_ticks(&song, None, 13);
+    for (n, tick) in ticks.iter().enumerate() {
+        let phase = if n < 8 { n } else { n % 4 };
+        assert_eq!(tick.pattern, usize::from((8..12).contains(&n)));
+        assert_eq!(tick.wrapped, n == 12);
+        assert_eq!(tick.row, n % 4);
+        assert_eq!(tick.track_rows[0], (phase % 3) as u8);
+        assert_eq!(tick.track_rows[1], (phase % 5) as u8);
+        assert_eq!(tick.track_rows[2], (n % 4) as u8);
+    }
+    let looping = collect_ticks(&song, Some(0), 8);
+    assert_eq!(looping[4].track_rows[..3], [1, 4, 0]);
+    assert!(looping[4].wrapped);
+}
+
+#[test]
+fn lane_lengths_and_commands_roundtrip_and_old_projects_follow_master() {
+    let mut song = Song::blank();
+    let pattern = &mut song.patterns[0];
+    pattern.resize(4, 0, 7);
+    pattern.rows[6][0].fx = RETRIG;
+    pattern.rows[6][0].value = 0x93;
+    pattern.rows[1][1].fx = LOCAL_LOOP;
+    pattern.rows[1][1].value = 0xb1;
+    let mut json = serde_json::to_value(&song).unwrap();
+    let restored = Song::from_json(&json.to_string()).unwrap();
+    let pattern = &restored.patterns[0];
+    assert_eq!(pattern.length(), 4);
+    assert_eq!(pattern.track_length(0), 7);
+    assert_eq!(pattern.track_length(1), 4);
+    assert_eq!(pattern.rows, song.patterns[0].rows);
+    json["patterns"][0]["track_lengths"][0] = 8.into();
+    assert!(Song::from_json(&json.to_string()).is_err());
+    let old = json["patterns"][0].as_object_mut().unwrap();
+    old.remove("master_rows");
+    old.remove("track_lengths");
+    let restored = Song::from_json(&json.to_string()).unwrap();
+    let pattern = &restored.patterns[0];
+    assert_eq!(pattern.length(), 7);
+    assert!((0..MAX_TRACKS).all(|ch| pattern.track_length(ch) == 7));
+}
+
+#[test]
+fn master_dynamics_roundtrip_and_legacy_defaults() {
+    let mut song = Song::blank();
+    song.master_fx.enabled = true;
+    song.master_fx.drive_db = 6.;
+    let mut json = serde_json::to_value(&song).unwrap();
+    assert_eq!(
+        Song::from_json(&json.to_string()).unwrap().master_fx,
+        song.master_fx
+    );
+    json["master_fx"]["ceiling_db"] = 1.into();
+    assert!(Song::from_json(&json.to_string()).is_err());
+    json.as_object_mut().unwrap().remove("master_fx");
+    assert_eq!(
+        Song::from_json(&json.to_string()).unwrap().master_fx,
+        MasterFx::default()
+    );
+}

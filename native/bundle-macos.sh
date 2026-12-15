@@ -44,11 +44,10 @@ plutil -lint "$contents/Info.plist"
 
 icons="$out/$profile/Chasm.iconset"
 mkdir -p "$icons"
-sips --padToHeightWidth 64 64 --padColor 0F1218 ../favicon.png --out "$out/$profile/Chasm.png" >/dev/null
 for size in 16 32 128 256 512; do
     base="$icons/icon_${size}x$size"
-    sips -Z "$size" "$out/$profile/Chasm.png" --out "$base.png" >/dev/null
-    sips -Z "$((size * 2))" "$out/$profile/Chasm.png" --out "$base@2x.png" >/dev/null
+    sips -Z "$size" desktop/Chasm.png --out "$base.png" >/dev/null
+    sips -Z "$((size * 2))" desktop/Chasm.png --out "$base@2x.png" >/dev/null
 done
 iconutil -c icns "$icons" -o "$contents/Resources/Chasm.icns"
 codesign --force --sign - "$app"
