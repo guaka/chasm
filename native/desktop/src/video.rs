@@ -200,6 +200,7 @@ impl Deck {
                 .unwrap_or((id, song.instruments[id].video_start as usize));
             song.instruments
                 .get(idx)
+                .filter(|i| i.kind == Kind::Video)
                 .and_then(|i| i.video.as_ref().map(|v| (v, frame, i.video_blend)))
         };
         let Some((video, frame, blend)) = source else {
@@ -279,20 +280,16 @@ pub(super) fn inherit_media(i: &mut Instrument, old: Instrument) {
     };
 }
 
-fn assign(i: &mut Instrument, video: Video, sample: Sample, with_audio: bool) {
-    if with_audio && i.kind != Kind::Video {
+fn assign(i: &mut Instrument, video: Video, sample: Sample) {
+    if i.kind != Kind::Video {
         let previous = std::mem::replace(i, Instrument::preset(Kind::Video));
         i.channel = previous.channel;
         i.device = previous.device;
         i.program = previous.program;
         i.video_audio = previous.sample;
     }
-    if i.kind == Kind::Video {
-        i.name = video.title.chars().take(24).collect();
-        i.sample = Some(sample);
-    } else {
-        i.video_audio = Some(sample);
-    }
+    i.name = video.title.chars().take(24).collect();
+    i.sample = Some(sample);
     i.video_start = 0;
     i.video_end = (video.pixels.len() / FRAME) as u16;
     i.video = Some(video);
@@ -421,25 +418,24 @@ impl App {
         ScrollArea::vertical().id_salt("video settings").show(ui,|ui|{
             if let Some(media)=&self.deck.candidate {
                 ui.add(Label::new(format!("{}  ·  {}",media.0.title,media.0.creator)).truncate());
-                let mut load=None;
+                let mut load=false;
                 let mut cancel=false;
                 ui.horizontal_wrapped(|ui|{
                     if ui.button("▶ Preview").clicked(){
                         self.deck.audition=true;
                         self.player.preview(media.1.pcm.clone(),media.1.rate);
                     }
-                    if accent(ui,&format!("Load video + audio into {:02X}",self.instrument)) {load=Some(true);}
-                    if self.song.instruments[self.instrument].kind!=Kind::Video && ui.button("Attach picture only").clicked(){load=Some(false);}
+                    load=accent(ui,&format!("Load video + audio into {:02X}",self.instrument));
                     cancel=ui.button("Cancel").clicked();
                 });
-                label(ui,"Attach picture only keeps this instrument’s sound.");
+                label(ui,"Loading switches this instrument to Video.");
                 credit(ui,&media.0);
-                if cancel || load.is_some(){
+                if cancel || load{
                     self.player.preview(std::sync::Arc::from([]),48000);
                     let (video,sample)=*self.deck.candidate.take().unwrap();
-                    if let Some(sound)=load {
+                    if load {
                         self.remember();
-                        assign(&mut self.song.instruments[self.instrument],video,sample,sound);
+                        assign(&mut self.song.instruments[self.instrument],video,sample);
                         let track=self.instrument.min(self.song.tracks.len()-1);
                         self.song.add_video_layer(track);
                         if let Some(l)=self.song.video_layers.iter_mut().find(|l|l.track==track){
@@ -450,7 +446,7 @@ impl App {
                         self.status=format!("Attached clip to instrument {:02X}",self.instrument);
                     }
                 }
-            } else {
+            } else if self.song.instruments[self.instrument].kind == Kind::Video {
                 let frame=self.player.video_frame().filter(|(id,_)|*id==self.instrument).map(|(_,f)|f);
                 if controls(ui,&mut self.song.instruments[self.instrument],frame){ self.change(); }
                 label(ui,"C-4 plays at original speed in Free mode. Beat lengths follow the song tempo.");
@@ -477,10 +473,9 @@ mod tests {
             title: "soundtrack".into(),
             ..Default::default()
         };
-        assign(&mut i, video, audio, false);
-        assert_eq!(i.sample.as_ref().unwrap().title, "kick");
-        let mut player = Instrument::preset(Kind::Video);
-        inherit_media(&mut player, i);
+        assign(&mut i, video, audio);
+        assert_eq!(i.kind, Kind::Video);
+        let player = i;
         assert_eq!(player.sample.as_ref().unwrap().title, "soundtrack");
         let mut sampler = Instrument::preset(Kind::Sampler);
         inherit_media(&mut sampler, player);

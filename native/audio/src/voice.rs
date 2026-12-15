@@ -34,7 +34,9 @@ impl VideoClock {
         rate: f32,
         bpm: f64,
     ) -> Option<f32> {
-        let inst = bank.get(self.instrument)?;
+        let inst = bank
+            .get(self.instrument)
+            .filter(|i| i.kind == Kind::Video)?;
         let frames = inst.video.as_ref()?.pixels.len() / FRAME_BYTES;
         let start = usize::from(inst.video_start) * FRAME_SAMPLES;
         let end = if inst.video_end == 0 {
@@ -65,9 +67,7 @@ impl VideoClock {
         let source = index(offset);
         self.frame = source / FRAME_SAMPLES;
         let mut audio = 0.;
-        if inst.kind == Kind::Video
-            && let Some(s) = inst.sample.as_ref()
-        {
+        if let Some(s) = inst.sample.as_ref() {
             let next = if offset + 1 < len {
                 offset + 1
             } else if inst.video_loop {
@@ -230,7 +230,7 @@ impl Voice {
         let slide =
             cell.fx == 5 && inst.kind == Kind::Acid && self.instrument == Some(cell.instrument);
         self.instrument = (inst.kind != Kind::Midi).then_some(cell.instrument);
-        self.video = inst.video.as_ref().map(|_| VideoClock {
+        self.video = (inst.kind == Kind::Video && inst.video.is_some()).then_some(VideoClock {
             instrument: cell.instrument,
             ..Default::default()
         });
@@ -424,7 +424,6 @@ impl Voice {
     }
 
     fn render_inner(&mut self, instruments: &[Instrument], bpm: f64) -> f32 {
-        // Video attachment may outlive a drum, MIDI event or short sample.
         let mut video_audio = 0.;
         if let Some(clock) = &mut self.video {
             if let Some(value) = clock.step(instruments, self.note, self.hz, bpm) {

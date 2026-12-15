@@ -40,9 +40,7 @@ impl App {
                     ui.selectable_value(&mut self.instrument, j, format!("{j:02X}  {}", i.name));
                 }
             });
-        if self.song.instruments[self.instrument].video.is_some()
-            || self.player.video_frame().is_some()
-        {
+        if self.song.instruments[self.instrument].kind == Kind::Video {
             self.deck
                 .monitor(ui, &self.player, &self.song, self.instrument);
         }
@@ -89,7 +87,7 @@ impl App {
                 .changed();
         });
         ui.separator();
-        if i.kind == Kind::Video || i.video.is_some() {
+        if i.kind == Kind::Video {
             if ui.button("Video player   F9").clicked() {
                 self.view = View::Video;
             }
@@ -102,8 +100,6 @@ impl App {
                     .map(|(_, f)| f),
             );
             ui.separator();
-        } else if ui.button("+ Attach video   F9").clicked() {
-            self.view = View::Video;
         }
         if i.kind == Kind::Midi {
             label(ui, "MIDI OUTPUT");
@@ -287,8 +283,8 @@ pub fn help(ui: &mut Ui) {
  ("Cmd/Ctrl + C X V Z","Copy, cut, paste and undo tracker edits"),
  ("Track + / −","Add a note column for a chord or remove an empty one. Up to four notes per track."),
  ("Show IN","Reveal instrument numbers. Tracks using multiple instruments show them automatically."),
- ("F7   Visuals","Choose Horizon, Orbit or Scope. Click the corner preview to expand."),
- ("F9   Video","Browse Commons or local clips. Load audio + picture or attach picture to an instrument."),
+ ("F7   Visuals","Choose Horizon, Orbit or Scope per audio layer. Video layers play clips."),
+ ("F9   Video","Browse Commons or local clips. Load a clip and its audio into a Video instrument."),
  ("Envelopes","Drag A, D and R horizontally. Drag S vertically."),
  ("IN   VL   FX   VV","Enter two hex digits for instrument, velocity, effect and value"),
  ("Qxy","Retrigger every y ticks. Q72 halves volume every 2 ticks. Q00 recalls the last setting."),

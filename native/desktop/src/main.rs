@@ -123,7 +123,8 @@ impl App {
             }
         }
         ctx.set_style(style);
-        let song = Song::default();
+        let mut song = Song::default();
+        visuals::initialize(&mut song);
         let player = audio::Player::new(song.clone());
         Self {
             song,
@@ -157,6 +158,7 @@ impl App {
         }
     }
     fn change(&mut self) {
+        visuals::reconcile(&mut self.song);
         self.dirty = true;
         self.revision += 1;
         self.player.update(self.song.clone());
@@ -261,6 +263,7 @@ impl App {
         self.deck = Default::default();
         self.visuals = Default::default();
         self.song = song;
+        visuals::initialize(&mut self.song);
         self.mixer_track = 0;
         self.revision += 1;
         self.cursor = Cursor::default();
@@ -705,6 +708,7 @@ mod tests {
     fn drag_preview_moves_only_selected_layer() {
         let ctx = Context::default();
         let mut app = App::new(&ctx);
+        app.song.video_layers.clear();
         app.song.add_video_layer(1);
         app.song.add_video_layer(2);
         app.visuals.selected = Some(1);

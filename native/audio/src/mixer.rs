@@ -137,12 +137,14 @@ impl Lane {
                     }
                 }
                 Some(pitch) => {
-                    if let Some(id) = self.clip {
-                        self.override_clock = Some((VideoClock::new(id), slot, pitch as f32));
-                    }
                     if let Some(inst) = song.instruments.get(cell.instrument)
-                        && (inst.kind != Kind::Midi || inst.video.is_some())
+                        && inst.kind != Kind::Midi
                     {
+                        if inst.kind == Kind::Video
+                            && let Some(id) = self.clip
+                        {
+                            self.override_clock = Some((VideoClock::new(id), slot, pitch as f32));
+                        }
                         voice.start(Cell { note, ..cell }, inst);
                         self.active |= 1 << slot;
                     } else {
@@ -280,7 +282,9 @@ impl Mixer {
                 .iter()
                 .find(|l| l.track == index)
                 .and_then(|l| match l.source {
-                    engine::LayerSource::Clip(id) => Some(id),
+                    engine::LayerSource::Clip(id) if song.instruments[id].kind == Kind::Video => {
+                        Some(id)
+                    }
                     _ => None,
                 });
             if lane.clip != clip {

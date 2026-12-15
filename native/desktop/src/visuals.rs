@@ -1,9 +1,57 @@
 use super::*;
 use std::f32::consts::TAU;
 
+const GRAPHICS: [LayerSource; 3] = [LayerSource::Horizon, LayerSource::Orbit, LayerSource::Scope];
+
+fn video_track(song: &Song, track: usize) -> bool {
+    song.instruments[track].kind == Kind::Video
+        || song.patterns.iter().any(|pattern| {
+            pattern
+                .rows
+                .iter()
+                .take(pattern.track_length(track))
+                .any(|row| {
+                    let cell = row[track];
+                    song.instruments[cell.instrument].kind == Kind::Video
+                        && std::iter::once(cell.note)
+                            .chain(cell.extra_notes)
+                            .flatten()
+                            .any(|n| n < OFF)
+                })
+        })
+}
+
+// Older songs stored a global overlay. Give it a track only for an otherwise
+// empty scene, respecting an explicit removal of the final layer.
+pub(super) fn initialize(song: &mut Song) {
+    if song.video_layers.is_empty()
+        && !song.video_layers_cleared
+        && let Some(&source) = GRAPHICS.get(song.master_scene)
+        && let Some(track) = (0..song.tracks.len()).find(|&ch| !video_track(song, ch))
+    {
+        song.add_video_layer(track);
+        song.video_layers[0].source = source;
+    }
+    song.master_scene = 3;
+    reconcile(song);
+}
+
+pub(super) fn reconcile(song: &mut Song) {
+    for index in 0..song.video_layers.len() {
+        let layer = &song.video_layers[index];
+        song.video_layers[index].source = match (video_track(song, layer.track), layer.source) {
+            (true, LayerSource::Clip(id)) if song.instruments[id].kind == Kind::Video => {
+                layer.source
+            }
+            (true, _) => LayerSource::Instrument,
+            (false, source) if GRAPHICS.contains(&source) => source,
+            (false, _) => LayerSource::Orbit,
+        };
+    }
+}
+
 #[derive(Default)]
 pub struct Stage {
-    energy: f32,
     pictures: [video::Picture; MAX_TRACKS],
     pub(super) selected: Option<usize>,
     hide_layers: bool,
@@ -23,18 +71,13 @@ fn move_layer(layer: &mut VideoLayer, delta: Vec2, canvas: Rect) {
 
 impl Stage {
     fn paint(&mut self, ui: &Ui, player: &audio::Player, song: &Song, rect: Rect) {
-        let (signal, beats) = player.visual_signal();
+        let beats = player.visual_beats();
         let pulse = if player.position().is_some() {
             (1. - beats.fract()).powi(4)
         } else {
             0.
         };
         let t = ui.input(|i| i.time) as f32;
-        let level = signal
-            .iter()
-            .fold(0f32, |a, x| a.max(x.abs()))
-            .max(player.meter());
-        self.energy = (self.energy * 0.92).max(level.sqrt());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 6., Color32::from_rgb(6, 9, 20));
         for layer in &song.video_layers {
@@ -67,17 +110,6 @@ impl Stage {
                     scene(&p, area, mode, t, energy, pulse * energy, &wave);
                 }
             }
-        }
-        if song.master_scene < 3 {
-            scene(
-                &painter,
-                rect,
-                song.master_scene,
-                t,
-                self.energy,
-                pulse,
-                &signal,
-            );
         }
     }
 
@@ -173,20 +205,6 @@ impl App {
     pub(super) fn stage(&mut self, ui: &mut Ui) {
         ui.ctx().request_repaint_after(Duration::from_millis(16));
         ui.horizontal(|ui| {
-            label(ui, "MASTER");
-            for (i, name) in ["Horizon", "Orbit", "Scope", "Layers only"]
-                .into_iter()
-                .enumerate()
-            {
-                if ui
-                    .selectable_value(&mut self.song.master_scene, i, name)
-                    .changed()
-                {
-                    self.dirty = true;
-                    self.revision += 1;
-                }
-            }
-            ui.separator();
             if ui
                 .button(if self.visuals.hide_layers {
                     "Show layers"
@@ -218,7 +236,7 @@ impl App {
     fn layers(&mut self, ui: &mut Ui) {
         let mut add = None;
         ui.horizontal(|ui| {
-            ui.heading("Video layers");
+            ui.heading("Layers");
             ui.menu_button("+ Track", |ui| {
                 for (id, track) in self.song.tracks.iter().enumerate() {
                     let used = self.song.video_layers.iter().any(|l| l.track == id);
@@ -241,7 +259,7 @@ impl App {
         if self.song.video_layers.is_empty() {
             label(
                 ui,
-                "Add a track to mix its clip or generate graphics from its audio.",
+                "Add a track for audio graphics or a Video track for clips.",
             );
             return;
         }
@@ -309,22 +327,34 @@ impl App {
         ui.separator();
         label(ui, format!("TRACK {:02X}  /  SOURCE", layer.track));
         let old = layer.source;
-        ComboBox::from_id_salt("layer source")
-            .width(231.)
-            .selected_text(source_name(old, &self.song))
-            .show_ui(ui, |ui| {
-                use LayerSource::*;
-                for source in [Instrument, Horizon, Orbit, Scope].into_iter().chain(
-                    self.song
-                        .instruments
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, i)| i.video.is_some())
-                        .map(|(id, _)| Clip(id)),
-                ) {
+        let video = !GRAPHICS.contains(&old);
+        if video {
+            ComboBox::from_id_salt("layer source")
+                .width(231.)
+                .selected_text(source_name(old, &self.song))
+                .show_ui(ui, |ui| {
+                    for source in std::iter::once(LayerSource::Instrument).chain(
+                        self.song
+                            .instruments
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, i)| i.kind == Kind::Video && i.video.is_some())
+                            .map(|(id, _)| LayerSource::Clip(id)),
+                    ) {
+                        ui.selectable_value(
+                            &mut layer.source,
+                            source,
+                            source_name(source, &self.song),
+                        );
+                    }
+                });
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                for source in GRAPHICS {
                     ui.selectable_value(&mut layer.source, source, source_name(source, &self.song));
                 }
             });
+        }
         let mut edit = layer.source != old;
         ui.spacing_mut().slider_width = 104.;
         edit |= ui
@@ -338,7 +368,7 @@ impl App {
                 layer.center = [0.5; 2];
                 edit = true;
             }
-            if ui.small_button("Choose clip  F9").clicked() {
+            if video && ui.small_button("Choose clip  F9").clicked() {
                 self.browser_target = Some(layer.track);
                 self.view = View::Video;
             }
@@ -505,6 +535,29 @@ fn scene(p: &Painter, r: Rect, mode: usize, t: f32, energy: f32, pulse: f32, wav
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scenes_are_track_local_and_follow_instrument_changes() {
+        let mut song = Song::blank();
+        song.master_scene = 2;
+        initialize(&mut song);
+        song.add_video_layer(1);
+        song.video_layers[1].source = LayerSource::Horizon;
+        song.instruments[2] = Instrument::preset(Kind::Video);
+        song.add_video_layer(2);
+        reconcile(&mut song);
+        assert_eq!(song.video_layers[0].source, LayerSource::Scope);
+        assert_eq!(song.video_layers[1].source, LayerSource::Horizon);
+        assert_eq!(song.video_layers[2].source, LayerSource::Instrument);
+        song.instruments[2] = Instrument::preset(Kind::Kick);
+        song.video_layers[1].source = LayerSource::Clip(2);
+        reconcile(&mut song);
+        assert_eq!(song.video_layers[1].source, LayerSource::Orbit);
+        assert_eq!(song.video_layers[2].source, LayerSource::Orbit);
+        song.video_layers.clear();
+        song.video_layers_cleared = true;
+        initialize(&mut song);
+        assert!(song.video_layers.is_empty());
+    }
     #[test]
     fn only_playing_frames_are_composited_at_instrument_opacity() {
         let ctx = Context::default();

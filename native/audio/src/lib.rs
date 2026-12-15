@@ -548,6 +548,9 @@ impl Player {
             f32::from_bits(self.metrics.track_scope[track][i / 16][i % 16].load(Relaxed))
         })
     }
+    pub fn visual_beats(&self) -> f32 {
+        f32::from_bits(self.metrics.beats.load(Relaxed))
+    }
     pub fn visual_signal(&self) -> ([f32; 256], f32) {
         let start = self.metrics.scope_end.load(Relaxed);
         (
@@ -873,7 +876,7 @@ mod tests {
     }
 
     #[test]
-    fn beat_locked_attached_video_outlives_drum_and_overlapping_midi() {
+    fn legacy_attachments_do_not_run_on_drums_or_midi() {
         let mut song = Song::blank();
         song.bpm = 120.;
         song.instruments[0] = clip(Kind::Kick);
@@ -885,14 +888,14 @@ mod tests {
         player.play(None);
         let mut out = vec![0f32; 96000];
         rt.fill(&mut out[..6000], 1, Duration::ZERO);
-        assert_eq!(player.video_frame(), Some((0, 0)));
+        assert_eq!(player.video_frame(), None);
         rt.fill(&mut out[6000..15600], 1, Duration::ZERO);
-        assert_eq!(player.video_frame(), Some((1, 7)));
-        assert_eq!(player.track_video(0), Some((0, 1)));
-        assert_eq!(player.track_video(1), Some((1, 7)));
+        assert_eq!(player.video_frame(), None);
+        assert_eq!(player.track_video(0), None);
+        assert_eq!(player.track_video(1), None);
         rt.fill(&mut out[15600..96000], 1, Duration::ZERO);
-        assert_eq!(player.video_frame(), Some((0, 7)));
-        assert_eq!(player.track_video(0), Some((0, 7)));
+        assert_eq!(player.video_frame(), None);
+        assert_eq!(player.track_video(0), None);
         assert_eq!(player.track_video(1), None);
         assert!(out[50000..].iter().all(|&x| x == 0.));
         rt.fill(&mut out[..1], 1, Duration::ZERO);
@@ -900,7 +903,7 @@ mod tests {
     }
 
     #[test]
-    fn separate_layer_clip_follows_track_and_keeps_original_audio() {
+    fn audio_track_ignores_legacy_clip_override() {
         let mut song = Song::blank();
         song.instruments[1] = clip(Kind::Video);
         song.patterns[0].rows[0][0].note = Some(60);
@@ -914,10 +917,26 @@ mod tests {
         let mut expected = actual;
         rt.fill(&mut actual, 1, Duration::ZERO);
         reference.fill(&mut expected, 1, Duration::ZERO);
-        assert_eq!(player.track_video(0), Some((1, 1)));
+        assert_eq!(player.track_video(0), None);
         assert_eq!(actual, expected);
         assert!(player.visual_track(0).iter().any(|v| v.abs() > 0.));
         assert!(player.visual_track(1).iter().all(|v| *v == 0.));
+    }
+
+    #[test]
+    fn clip_override_only_follows_video_notes() {
+        let mut song = Song::blank();
+        song.instruments[1] = clip(Kind::Video);
+        song.instruments[2] = clip(Kind::Video);
+        song.patterns[0].rows[0][0].note = Some(60);
+        song.patterns[0].rows[0][0].instrument = 2;
+        song.add_video_layer(0);
+        song.video_layers[0].source = engine::LayerSource::Clip(1);
+        let (mut rt, mut player) = Runtime::new(song, 48000);
+        player.play(None);
+        rt.fill(&mut [0f32; 2500], 1, Duration::ZERO);
+        assert_eq!(player.track_video(0), Some((1, 1)));
+        assert_eq!(player.video_frame(), Some((2, 1)));
     }
 
     #[test]
