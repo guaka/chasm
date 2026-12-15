@@ -393,6 +393,8 @@ impl App {
             )
             .changed();
         ui.separator();
+        self.track_graphics(ui, selected);
+        let track = &mut self.song.tracks[selected];
         label(ui, "INSERT CHAIN");
         let mut action = None;
         let count = track.effects.len();

@@ -575,7 +575,12 @@ impl App {
                 .frame(panel())
                 .show(ctx, |ui| {
                     self.with_preview(ui, false, |app, ui| {
-                        ScrollArea::vertical().show(ui, |ui| app.inspector(ui));
+                        ScrollArea::vertical().show(ui, |ui| {
+                            if app.view == View::Pattern {
+                                app.track_graphics(ui, app.cursor.ch);
+                            }
+                            app.inspector(ui);
+                        });
                     })
                 });
         }

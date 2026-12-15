@@ -50,6 +50,18 @@ pub(super) fn reconcile(song: &mut Song) {
     }
 }
 
+fn set_graphics(song: &mut Song, track: usize, source: Option<LayerSource>) {
+    if let Some(source) = source {
+        song.add_video_layer(track);
+        if let Some(layer) = song.video_layers.iter_mut().find(|l| l.track == track) {
+            layer.source = source;
+        }
+    } else {
+        song.video_layers.retain(|l| l.track != track);
+        song.video_layers_cleared = song.video_layers.is_empty();
+    }
+}
+
 #[derive(Default)]
 pub struct Stage {
     pictures: [video::Picture; MAX_TRACKS],
@@ -153,6 +165,34 @@ fn source_name(source: LayerSource, song: &Song) -> String {
 }
 
 impl App {
+    pub(super) fn track_graphics(&mut self, ui: &mut Ui, track: usize) {
+        let layer = self.song.video_layers.iter().find(|l| l.track == track);
+        if layer.map_or_else(
+            || video_track(&self.song, track),
+            |l| !GRAPHICS.contains(&l.source),
+        ) {
+            return;
+        }
+        let current = layer.map(|l| l.source);
+        let mut next = current;
+        label(ui, format!("TRACK {track:02X}  /  VISUALS"));
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().button_padding = vec2(5., 4.);
+            ui.spacing_mut().item_spacing.x = 4.;
+            ui.selectable_value(&mut next, None, "Off");
+            for source in GRAPHICS {
+                ui.selectable_value(&mut next, Some(source), source_name(source, &self.song));
+            }
+        });
+        if next != current {
+            self.remember();
+            set_graphics(&mut self.song, track, next);
+            self.visuals.selected = next.map(|_| track);
+            self.change();
+        }
+        ui.separator();
+    }
+
     fn stage_canvas(&mut self, ui: &mut Ui, r: Rect, mini: bool) {
         self.visuals.paint(ui, &self.player, &self.song, r);
         let hit = ui.allocate_rect(r, Sense::click_and_drag());
@@ -349,11 +389,10 @@ impl App {
                     }
                 });
         } else {
-            ui.horizontal_wrapped(|ui| {
-                for source in GRAPHICS {
-                    ui.selectable_value(&mut layer.source, source, source_name(source, &self.song));
-                }
-            });
+            label(
+                ui,
+                format!("{} · Edit in track settings", source_name(old, &self.song)),
+            );
         }
         let mut edit = layer.source != old;
         ui.spacing_mut().slider_width = 104.;
@@ -535,6 +574,22 @@ fn scene(p: &Painter, r: Rect, mode: usize, t: f32, energy: f32, pulse: f32, wav
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn track_settings_add_switch_and_disable_a_layer() {
+        let mut song = Song::blank();
+        set_graphics(&mut song, 2, Some(LayerSource::Orbit));
+        song.video_layers[0].center = [0.2, 0.6];
+        set_graphics(&mut song, 1, Some(LayerSource::Scope));
+        set_graphics(&mut song, 2, Some(LayerSource::Horizon));
+        assert_eq!(song.video_layers.len(), 2);
+        assert_eq!(song.video_layers[0].center, [0.2, 0.6]);
+        assert_eq!(song.video_layers[0].source, LayerSource::Horizon);
+        set_graphics(&mut song, 2, None);
+        assert_eq!(song.video_layers[0].source, LayerSource::Scope);
+        set_graphics(&mut song, 1, None);
+        initialize(&mut song);
+        assert!(song.video_layers.is_empty());
+    }
     #[test]
     fn scenes_are_track_local_and_follow_instrument_changes() {
         let mut song = Song::blank();

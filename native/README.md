@@ -89,7 +89,7 @@ In **F3** select a track and scroll the right rack to **Shared Sends**. Set dela
 
 Press **F7** or start with `cargo run --release -p chasm-desktop -- --visuals`. Horizon draws a moving landscape, Orbit wraps the waveform into rings and Scope plots the live signal. These work offline. Click the live preview in the bottom-right corner to expand it.
 
-In **F7 → + Track**, add each track separately. Select an audio layer to choose **Horizon**, **Orbit** or **Scope**. Each uses only that track’s signal. Video layers play their instrument clip or another Video instrument’s picture. Older audio attachments stay stored but no longer trigger video loops.
+In the **F2** pattern sidebar or **F3** mixer track settings, choose **Horizon**, **Orbit** or **Scope** under **Track / Visuals**. This adds the layer automatically. **Off** removes it. Use **F7** to arrange layers. Each uses only that track’s signal. Video layers play their instrument clip or another Video instrument’s picture. Older audio attachments stay stored but no longer trigger video loops.
 
 Drag in the bottom-right preview or the large scene to position the selected layer. A click on the small preview still opens F7. Use the layer arrows to reorder, adjust Size and Opacity, or click Center to reset the position. Projects and autosave remember the mix.
 
