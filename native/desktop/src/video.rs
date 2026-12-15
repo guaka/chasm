@@ -544,27 +544,35 @@ fn load_video(song: &mut Song, id: usize, video: Video, sample: Sample) {
 impl App {
     pub(super) fn video_panel(&mut self, ui: &mut Ui) {
         self.deck.poll();
+        let target = self.media_track();
         ui.ctx().request_repaint_after(Duration::from_millis(25));
         ScrollArea::horizontal()
             .id_salt("loaded clips")
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     label(ui, "VIDEOS");
-                    for (id, i) in self.song.instruments.iter().enumerate() {
+                    for (id, i) in self
+                        .song
+                        .instruments
+                        .iter()
+                        .take(self.song.tracks.len())
+                        .enumerate()
+                    {
                         if i.kind != Kind::Video || i.video.is_none() {
                             continue;
                         }
                         let active = monitor_position(&self.player, id).is_some();
-                        let name =
-                            format!("{}{:02X}  {}", if active { "▶ " } else { "" }, id, i.name);
+                        let name = format!(
+                            "{}{:02X}  {}",
+                            if active { "▶ " } else { "" },
+                            id,
+                            self.song.tracks[id].name
+                        );
                         if ui
-                            .selectable_label(
-                                self.instrument == id && self.deck.candidate.is_none(),
-                                name,
-                            )
+                            .selectable_label(target == id && self.deck.candidate.is_none(), name)
                             .clicked()
                         {
-                            self.instrument = id;
+                            self.browser_target = Some(id);
                             self.deck.candidate = None;
                             if self.deck.audition {
                                 self.player.preview(std::sync::Arc::from([]), 48000);
@@ -577,39 +585,26 @@ impl App {
                 });
             });
         ui.horizontal_wrapped(|ui| {
-            label(ui, "TARGET");
-            ComboBox::from_id_salt("video target")
-                .width(176.)
-                .selected_text(format!(
-                    "{:02X}  {}",
-                    self.instrument, self.song.instruments[self.instrument].name
-                ))
-                .show_ui(ui, |ui| {
-                    for (idx, i) in self.song.instruments.iter().enumerate() {
-                        ui.selectable_value(
-                            &mut self.instrument,
-                            idx,
-                            format!("{idx:02X}  {}", i.name),
-                        );
-                    }
-                });
+            self.media_track_picker(ui);
             if ui.button("▶ Test C-4").clicked() {
                 self.deck.candidate = None;
-                self.player.preview_note(self.instrument, 60);
+                self.player.preview_note(self.media_track(), 60);
             }
             if ui.button("■ Stop").clicked() {
                 self.player.stop();
             }
         });
+        let target = self.media_track();
         let height = (ui.available_height() - 198.).max(125.);
         self.deck
-            .screen(ui, &self.player, &self.song, self.instrument, height, true);
+            .screen(ui, &self.player, &self.song, target, height, true);
         ScrollArea::vertical()
             .id_salt("video settings")
             .show(ui, |ui| self.video_settings(ui));
     }
 
     fn video_settings(&mut self, ui: &mut Ui) {
+        let target = self.media_track();
         if let Some(media) = &self.deck.candidate {
             ui.add(Label::new(format!("{}  ·  {}", media.0.title, media.0.creator)).truncate());
             let mut load = None;
@@ -630,15 +625,15 @@ impl App {
                 } else {
                     label(ui, "No unused track available");
                 }
-                if spare != Some(self.instrument)
+                if spare != Some(target)
                     && ui
                         .button(format!(
                             "Replace {:02X} · {}",
-                            self.instrument, self.song.instruments[self.instrument].name
+                            target, self.song.tracks[target].name
                         ))
                         .clicked()
                 {
-                    load = Some(self.instrument);
+                    load = Some(target);
                 }
                 cancel = ui.button("Cancel").clicked();
             });
@@ -654,14 +649,14 @@ impl App {
                 if let Some(id) = load {
                     self.remember();
                     load_video(&mut self.song, id, video, sample);
-                    self.instrument = id;
+                    self.browser_target = Some(id);
                     self.visuals.selected = Some(id);
                     self.change();
                     self.status = format!("Video {id:02X} ready · Add a C-4 to trigger it");
                 }
             }
-        } else if self.song.instruments[self.instrument].kind == Kind::Video {
-            let id = self.instrument;
+        } else if self.song.instruments[target].kind == Kind::Video {
+            let id = target;
             if id < self.song.tracks.len() && self.song.instruments[id].video.is_some() {
                 let p = &self.song.patterns[self.pattern];
                 let row = self.cursor.row.min(p.track_length(id) - 1);
