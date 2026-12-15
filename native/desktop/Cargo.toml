@@ -16,3 +16,5 @@ egui-wgpu = { version = "0.31", default-features = false }
 wgpu = { version = "24", default-features = false, features = ["metal"] }
 tokio = { version = "1", features = ["rt"] }
 tempfile = "3"
+serde.workspace = true
+serde_json.workspace = true

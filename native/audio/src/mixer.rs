@@ -95,6 +95,7 @@ struct Lane {
     clip: Option<usize>,
     override_clock: Option<(VideoClock, usize, f32)>,
     active: u8,
+    live_sample: f32,
     inserts: [Insert; 4],
     automation: [Option<f32>; 6],
 }
@@ -104,6 +105,7 @@ impl Lane {
         Self {
             voices: std::array::from_fn(|_| Voice::new(rate)),
             active: 0,
+            live_sample: 0.,
             clip: None,
             override_clock: None,
             inserts: std::array::from_fn(|_| Insert::new(rate)),
@@ -118,7 +120,7 @@ impl Lane {
             7..=8 => self.automation[(cell.fx - 3) as usize] = Some(param),
             _ => (),
         }
-        if cell.note == Some(OFF) {
+        if cell.note == Some(OFF) && !cell.primary_only {
             self.release();
             return;
         }
@@ -167,14 +169,21 @@ impl Lane {
     }
 
     fn release(&mut self) {
-        self.override_clock = None;
+        if self
+            .override_clock
+            .as_ref()
+            .is_some_and(|(_, slot, _)| *slot < self.voices.len())
+        {
+            self.override_clock = None;
+        }
         for voice in &mut self.voices {
             voice.off();
         }
     }
 
     fn retrigger(&mut self, song: &Song, volume: u16) {
-        if let Some((clock, _, _)) = &mut self.override_clock
+        if let Some((clock, slot, _)) = &mut self.override_clock
+            && *slot < self.voices.len()
             && let Some(id) = self.clip
         {
             *clock = VideoClock::new(id);
@@ -185,7 +194,7 @@ impl Lane {
     }
 
     fn render(&mut self, track: &Track, song: &Song, sends: &mut [f32; 2]) -> [f32; 2] {
-        let mut x = 0.;
+        let mut x = std::mem::take(&mut self.live_sample);
         let mut remaining = self.active;
         while remaining != 0 {
             let slot = remaining.trailing_zeros() as usize;
@@ -213,10 +222,19 @@ impl Lane {
     }
 }
 
+struct LiveVoice {
+    track: usize,
+    instrument: usize,
+    voice: Voice,
+}
+
 pub(crate) struct Mixer {
     pub peaks: [f32; MAX_TRACKS],
     pub signal: [f32; MAX_TRACKS],
     lanes: Vec<Lane>,
+    // Controller voices are independent of the four sequencer columns.
+    live: Vec<LiveVoice>,
+    live_mask: u16,
     aux: [Insert; 2],
     audible: [bool; MAX_TRACKS],
     master: Master,
@@ -230,6 +248,14 @@ impl Mixer {
         let mut mixer = Self {
             peaks: [0.; MAX_TRACKS],
             signal: [0.; MAX_TRACKS],
+            live: (0..16)
+                .map(|_| LiveVoice {
+                    track: 0,
+                    instrument: 0,
+                    voice: Voice::new(rate),
+                })
+                .collect(),
+            live_mask: 0,
             lanes: (0..MAX_TRACKS).map(|_| Lane::new(rate)).collect(),
             aux: [Insert::new(rate), Insert::new(rate)],
             audible: [false; MAX_TRACKS],
@@ -243,7 +269,55 @@ impl Mixer {
         mixer
     }
 
+    pub fn has_live(&self) -> bool {
+        self.live_mask != 0
+    }
+
+    pub fn live_on(&mut self, pad: usize, route: engine::PadRoute, velocity: u8, song: &Song) {
+        self.live_off(pad);
+        if !self.audible[route.track] {
+            return;
+        }
+        let LiveVoice {
+            track,
+            instrument,
+            voice,
+        } = &mut self.live[pad];
+        *instrument = route.instrument;
+        *track = route.track;
+        let inst = &song.instruments[route.instrument];
+        let lane = &mut self.lanes[*track];
+        if inst.kind == Kind::Video
+            && let Some(id) = lane.clip
+        {
+            lane.override_clock = Some((VideoClock::new(id), 4 + pad, route.note as f32));
+        }
+        voice.start(
+            Cell {
+                note: Some(route.note),
+                instrument: route.instrument,
+                volume: velocity,
+                ..Cell::default()
+            },
+            inst,
+        );
+        self.live_mask |= 1 << pad;
+    }
+
+    pub fn live_off(&mut self, pad: usize) {
+        let LiveVoice { track, voice, .. } = &mut self.live[pad];
+        voice.off();
+        let clock = &mut self.lanes[*track].override_clock;
+        if clock.as_ref().is_some_and(|(_, slot, _)| *slot == 4 + pad) {
+            *clock = None;
+        }
+    }
+
     pub fn reset(&mut self) {
+        self.live_mask = 0;
+        for LiveVoice { voice, .. } in &mut self.live {
+            voice.silence();
+        }
         self.master.reset();
         self.reduction = [0.; 4];
         for lane in &mut self.lanes {
@@ -300,6 +374,20 @@ impl Mixer {
                 lane.silence();
             }
         }
+        for (
+            pad,
+            LiveVoice {
+                track,
+                instrument,
+                voice,
+            },
+        ) in self.live.iter_mut().enumerate()
+        {
+            if !self.audible[*track] || song.instruments.get(*instrument).is_none() {
+                voice.silence();
+                self.live_mask &= !(1 << pad);
+            }
+        }
     }
 
     pub fn tick(&mut self, song: &Song, tick: engine::Tick) {
@@ -330,15 +418,20 @@ impl Mixer {
         tracks: &mut [usize; MAX_TRACKS],
     ) -> Option<(usize, usize)> {
         let mut latest = audition.video_frame();
-        for (dest, lane) in tracks.iter_mut().zip(&self.lanes) {
+        for (i, (dest, lane)) in tracks.iter_mut().zip(&self.lanes).enumerate() {
             if let Some((clock, _, _)) = &lane.override_clock {
                 *dest = clock.packed();
             }
-            if lane.active == 0 {
+            if lane.active == 0 && !self.has_live() {
                 continue;
             }
             let mut active = None;
-            for voice in &lane.voices {
+            for voice in lane.voices.iter().chain(
+                self.live
+                    .iter()
+                    .filter(|slot| slot.track == i)
+                    .map(|slot| &slot.voice),
+            ) {
                 if let Some(candidate) = voice.video_frame()
                     && active.is_none_or(|current: (u64, usize, usize)| candidate.0 <= current.0)
                 {
@@ -358,6 +451,16 @@ impl Mixer {
     }
 
     pub fn render(&mut self, song: &Song) -> [f32; 2] {
+        let mut mask = self.live_mask;
+        while mask != 0 {
+            let pad = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let LiveVoice { track, voice, .. } = &mut self.live[pad];
+            self.lanes[*track].live_sample += voice.render_at(&song.instruments, song.bpm);
+            if !voice.active() {
+                self.live_mask &= !(1 << pad);
+            }
+        }
         let mut stereo = [0.; 2];
         let mut sends = [0.; 2];
         for (i, (track, lane)) in song.tracks.iter().zip(&mut self.lanes).enumerate() {
@@ -472,6 +575,34 @@ mod tests {
         assert_eq!(tick.retriggers[0], Some(256));
         mixer.tick(&song, tick);
         assert_eq!(mixer.render(&song), [4. / 64.; 2]);
+    }
+
+    #[test]
+    fn primary_off_preserves_upper_columns_and_live_pads() {
+        let song = sampler();
+        let mut mixer = Mixer::new(&song, 48000);
+        mixer.lanes[0].row(chord(), &song);
+        let route = engine::PadRoute {
+            track: 0,
+            ..Default::default()
+        };
+        mixer.live_on(0, route, 127, &song);
+        mixer.live_on(1, route, 127, &song);
+        assert_eq!(mixer.render(&song), [6. / 64.; 2]);
+        mixer.lanes[0].row(
+            Cell {
+                note: Some(OFF),
+                primary_only: true,
+                ..Cell::default()
+            },
+            &song,
+        );
+        mixer.live_off(0);
+        mixer.render(&song);
+        // Zero release takes one sample to finish.
+        mixer.render(&song);
+        assert_eq!(mixer.lanes[0].active, 0b1110);
+        assert_eq!(mixer.live_mask, 0b10);
     }
 
     #[test]

@@ -122,6 +122,23 @@ Select Analog, Acid or Sampler in the track sidebar. Samples play dry by default
 
 Try a cutoff of 350 Hz, depth +4, a short attack, 0.28 s decay and 0.2 sustain. Set the amp release longer than the filter release to hear the entire sweep after note off.
 
+## MIDI input and LPD8 Wireless
+
+Open **F10** or **Cmd/Ctrl+0**. Chasm looks for the LPD8 automatically. Choose a device or Off in the input menu. The dot in the status bar shows the connection and lights up on pad hits. Click a note or CC label to learn another binding. Reusing an existing binding swaps the two controls.
+
+| LPD8 control | MIDI channel | Message | Default action |
+|---|---|---|---|
+| A bottom row | 11 | Notes 36–39 | Kick, snare, hat, clap |
+| A top row | 11 | Notes 40–43 | Bass, synth, loaded sampler, loaded video |
+| B bottom then top | 11 | Notes 44–51 | Selected track in C natural minor at the editor octave |
+| K1–K8 | 1 | CC 1–8 | Levels in kit order |
+
+**Auto** follows those note ranges. **Kit** or **Pitch** makes both banks play the same layout. The project saves the kit assignments, scale and root. Device, pad mappings and knob bank stay on this computer. MIDI output tracks require an assigned device and explicit forwarding. Use **Panic** to release live notes.
+
+- Leave **REC** off to audition. Arm it while stopped to enter a step. Hits within 50 ms share a step.
+- During playback, armed hits go to the nearest row of the played track. Up to four pitches share the highest velocity. Existing effects stay in place. Held pitches record releases. A recorded `=1=` releases only the first column and a manual `===` there releases the chord.
+- Switch the knob bank to **Sound** for the selected instrument or **Visuals** for the F7 layer. Move the orange marker across the current value to pick up a control. Knobs edit project settings with grouped undo and never record automation.
+
 ## Session restore
 
 Chasm periodically saves edits in the background and flushes the latest state on close. Reopening restores patterns, instruments, mixer settings, order, tempo, MIDI routes, cursor and step size with playback stopped. The local snapshot and its sample copies live in `~/Library/Application Support/Chasm/session/` on macOS. This is a single last session. Use **Save** for separate projects before starting a new one. Autosave leaves your explicitly saved project files unchanged.

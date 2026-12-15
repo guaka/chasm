@@ -1,5 +1,7 @@
 //! A single-producer MIDI queue. The audio callback computes deadlines but never
 //! calls a device API, sleeps, allocates a message, or waits for the sender.
+mod input;
+pub use input::{Input, InputEvent, InputMessage, inputs};
 mod platform;
 pub use platform::devices;
 
@@ -184,14 +186,7 @@ struct Route {
 // using a different instrument, channel, or even output device.
 type Chord = [Option<Route>; 4];
 
-fn sounding(chord: &Chord, route: &Route) -> bool {
-    chord.iter().flatten().any(|other| {
-        other.sounding
-            && other.key == route.key
-            && other.channel == route.channel
-            && other.device == route.device
-    })
-}
+type Key = (Device, u8, u8);
 
 pub struct Sink {
     worker: Option<thread::JoinHandle<()>>,
@@ -201,7 +196,8 @@ pub struct Sink {
     block: Deadline,
     sample_rate: u32,
     routes: [Chord; MAX_TRACKS],
-    audition: Option<(Device, u8, u8)>,
+    audition: Option<Key>,
+    live: [Option<Key>; 16],
     clocks: [Option<Device>; MAX_TRACKS],
     playing: bool,
 }
@@ -243,6 +239,7 @@ impl Sink {
                 clock,
                 sample_rate: 48000,
                 audition: None,
+                live: [None; 16],
                 routes: [[None; 4]; MAX_TRACKS],
                 clocks: [None; MAX_TRACKS],
                 playing: false,
@@ -272,43 +269,100 @@ impl Sink {
     pub fn stop(&mut self) {
         self.generation.fetch_add(1, Ordering::Release);
         self.audition = None;
+        self.live.fill(None);
         self.routes.fill([None; 4]);
         self.clocks.fill(None);
         self.playing = false;
     }
 
+    fn deadline(&self, frame: usize) -> Deadline {
+        self.clock.add(
+            self.block,
+            Duration::from_secs_f64(frame as f64 / self.sample_rate as f64),
+        )
+    }
+
+    // All owners of one physical key share its note-off, even across tracks.
+    fn held(&self) -> impl Iterator<Item = Key> + '_ {
+        self.routes
+            .iter()
+            .flatten()
+            .flatten()
+            .filter(|r| r.sounding)
+            .map(|r| (r.device, r.channel, r.key))
+            .chain(self.live.iter().flatten().copied())
+            .chain(self.audition)
+    }
+
+    fn press(
+        &mut self,
+        instrument: &Instrument,
+        key: u8,
+        velocity: u8,
+        time: Deadline,
+    ) -> Option<Key> {
+        if key >= 128 || velocity == 0 || instrument.kind != Kind::Midi {
+            return None;
+        }
+        let d = Device::new(&instrument.device)?;
+        let ch = instrument.channel.min(15);
+        // Program changes can interrupt every sounding key on the channel.
+        if instrument.program < 128
+            && !self
+                .held()
+                .any(|(device, channel, _)| channel == ch && device == d)
+        {
+            self.send(d, time, [0xc0 | ch, instrument.program, 0]);
+        }
+        if !self.held().any(|k| k == (d, ch, key)) {
+            self.send(d, time, [0x90 | ch, key, velocity.min(127)]);
+        }
+        Some((d, ch, key))
+    }
+
+    fn release_key(&mut self, key: Key, time: Deadline) {
+        if !self.held().any(|k| k == key) {
+            self.send(key.0, time, [0x80 | key.1, key.2, 0]);
+        }
+    }
+
     pub fn audition(&mut self, instrument: &Instrument, key: u8) {
         self.end_audition(0);
-        if key >= 128 || instrument.kind != Kind::Midi {
-            return;
-        }
-        let Some(d) = Device::new(&instrument.device) else {
-            return;
-        };
-        let ch = instrument.channel.min(15);
-        if instrument.program < 128 {
-            self.send(d, self.block, [0xc0 | ch, instrument.program, 0]);
-        }
-        self.send(d, self.block, [0x90 | ch, key, 100]);
-        self.audition = Some((d, ch, key));
+        self.audition = self.press(instrument, key, 100, self.block);
     }
 
     pub fn end_audition(&mut self, frame: usize) {
-        if let Some((device, ch, key)) = self.audition.take() {
-            let time = self.clock.add(
-                self.block,
-                Duration::from_secs_f64(frame as f64 / self.sample_rate as f64),
-            );
-            self.send(device, time, [0x80 | ch, key, 0]);
+        if let Some(key) = self.audition.take() {
+            self.release_key(key, self.deadline(frame));
+        }
+    }
+
+    pub fn live_on(
+        &mut self,
+        slot: usize,
+        inst: &Instrument,
+        note: u8,
+        velocity: u8,
+        frame: usize,
+    ) {
+        if slot >= self.live.len() {
+            return;
+        }
+        self.live_off(slot, frame);
+        self.live[slot] = self.press(inst, note, velocity, self.deadline(frame));
+    }
+
+    pub fn live_off(&mut self, slot: usize, frame: usize) {
+        if let Some(key) = self.live.get_mut(slot).and_then(Option::take) {
+            self.release_key(key, self.deadline(frame));
         }
     }
 
     fn release_voice(&mut self, track: usize, slot: usize, time: Deadline) {
         if let Some(route) = self.routes[track][slot].take()
             && route.sounding
-            && !sounding(&self.routes[track], &route)
         {
-            self.send(route.device, time, [0x80 | route.channel, route.key, 0]);
+            self.release_key((route.device, route.channel, route.key), time);
         }
     }
 
@@ -329,7 +383,11 @@ impl Sink {
         // MIDI has no independent note IDs for duplicate keys on a channel.
         // Share the note until its last subvoice releases it.
         route.sounding = velocity > 0;
-        if route.sounding && !sounding(&self.routes[track], &route) {
+        if route.sounding
+            && !self
+                .held()
+                .any(|k| k == (route.device, route.channel, route.key))
+        {
             self.send(
                 route.device,
                 time,
@@ -398,10 +456,7 @@ impl Sink {
 
     /// Engine ticks are 24 PPQN regardless of the selected ticks per row.
     pub fn tick(&mut self, frame: usize, song: &Song, tick: Tick) {
-        let time = self.clock.add(
-            self.block,
-            Duration::from_secs_f64(frame as f64 / self.sample_rate as f64),
-        );
+        let time = self.deadline(frame);
         if !self.playing {
             self.playing = true;
             self.refresh(song, time);
@@ -423,7 +478,7 @@ impl Sink {
             let keys = [cell.note, a, b, c];
             let old = self.routes[ch];
             if tick.tick == 0 {
-                if cell.note == Some(engine::OFF) {
+                if cell.note == Some(engine::OFF) && !cell.primary_only {
                     self.release(ch, time);
                 } else {
                     for (slot, key) in keys.iter().enumerate() {
@@ -454,7 +509,9 @@ impl Sink {
                 continue;
             };
             let channel = i.channel.min(15);
-            if cell.note != Some(engine::OFF) && keys.iter().flatten().any(|&k| k < 128) {
+            if (cell.note != Some(engine::OFF) || cell.primary_only)
+                && keys.iter().flatten().any(|&k| k < 128)
+            {
                 if i.program < 128
                     && !old.iter().flatten().any(|r| {
                         r.channel == channel && r.device == device && r.program == i.program
@@ -801,6 +858,70 @@ mod tests {
         sink.tick(0, &s, row(0));
         assert_eq!(drain(&mut rx)[0], [0xfa]);
     }
+    #[test]
+    fn live_and_sequence_share_key_until_last_release() {
+        let mut s = song();
+        s.midi_clock = false;
+        s.patterns[0].rows[1][0].note = Some(engine::OFF);
+        for sequence_first in [true, false] {
+            let (mut sink, mut rx) = Sink::channel();
+            sink.tick(0, &s, row(0));
+            drain(&mut rx);
+            sink.live_on(0, &s.instruments[0], 60, 79, 1);
+            if sequence_first {
+                sink.tick(2, &s, row(1));
+            } else {
+                sink.live_off(0, 2);
+            }
+            assert!(drain(&mut rx).is_empty());
+            if sequence_first {
+                sink.live_off(0, 3);
+            } else {
+                sink.tick(3, &s, row(1));
+            }
+            assert_eq!(drain(&mut rx), [vec![0x82, 60, 0]]);
+        }
+    }
+
+    #[test]
+    fn live_tracks_original_destination_and_velocity() {
+        let mut s = song();
+        let (mut sink, mut rx) = Sink::channel();
+        sink.live_on(15, &s.instruments[0], 63, 73, 0);
+        s.instruments[0].channel = 3;
+        sink.live_on(15, &s.instruments[0], 64, 81, 1);
+        sink.live_off(15, 2);
+        sink.live_off(15, 3);
+        assert_eq!(
+            drain(&mut rx),
+            [
+                vec![0xc2, 36],
+                vec![0x92, 63, 73],
+                vec![0x82, 63, 0],
+                vec![0xc3, 36],
+                vec![0x93, 64, 81],
+                vec![0x83, 64, 0]
+            ]
+        );
+    }
+
+    #[test]
+    fn recorded_primary_off_keeps_extra_notes() {
+        let mut s = song();
+        s.midi_clock = false;
+        s.patterns[0].rows[0][0].extra_notes[0] = Some(67);
+        s.patterns[0].rows[1][0].note = Some(engine::OFF);
+        s.patterns[0].rows[1][0].primary_only = true;
+        s.patterns[0].rows[2][0].note = Some(engine::OFF);
+        let (mut sink, mut rx) = Sink::channel();
+        sink.tick(0, &s, row(0));
+        drain(&mut rx);
+        sink.tick(1, &s, row(1));
+        assert_eq!(drain(&mut rx), [vec![0x82, 60, 0]]);
+        sink.tick(2, &s, row(2));
+        assert_eq!(drain(&mut rx), [vec![0x82, 67, 0]]);
+    }
+
     #[test]
     fn audition_uses_its_own_note_lifetime() {
         let (mut sink, mut rx) = Sink::channel();

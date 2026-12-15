@@ -60,6 +60,7 @@ fn note_at(cell: &Cell, field: usize) -> Option<u8> {
 }
 fn set_note(cell: &mut Cell, field: usize, note: Option<u8>) {
     if field == 0 {
+        cell.primary_only = false;
         cell.note = note;
     } else {
         cell.extra_notes[field - 5] = note;
@@ -189,7 +190,7 @@ impl Cursor {
             t.max(self.ch),
         )
     }
-    fn select(&mut self, shift: bool) {
+    pub(super) fn select(&mut self, shift: bool) {
         if !shift {
             self.anchor = None;
         } else {
@@ -257,6 +258,7 @@ impl App {
                             Key::Num7 => Key::F7,
                             Key::Num8 => Key::F8,
                             Key::Num9 => Key::F9,
+                            Key::Num0 => Key::F10,
                             other => other,
                         }
                     } else {
@@ -274,6 +276,7 @@ impl App {
                                 | Key::F7
                                 | Key::F8
                                 | Key::F9
+                                | Key::F10
                         )
                     {
                         match key {
@@ -293,6 +296,7 @@ impl App {
                         Key::F6 => self.view = View::Order,
                         Key::F7 => self.view = View::Visuals,
                         Key::F9 => self.view = View::Video,
+                        Key::F10 => self.view = View::Midi,
                         Key::F5 => self.play(),
                         Key::F8 => self.player.stop(),
                         Key::Space if !repeat => {
@@ -802,6 +806,8 @@ impl App {
                             };
                             let text = if selected && let Some(digit) = self.cursor.digit {
                                 format!("{digit:X}_")
+                            } else if k == 0 && cell.primary_only && cell.note == Some(OFF) {
+                                "=1=".into()
                             } else if note_field(k) {
                                 note_name(note_at(cell, k))
                             } else if blank && !selected {
@@ -1019,6 +1025,7 @@ mod tests {
             assert_eq!(app.song.patterns[0].rows[r][0].note, None);
         }
         let original = Cell {
+            primary_only: false,
             note: Some(51),
             extra_notes: [None; 3],
             instrument: 6,

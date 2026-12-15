@@ -806,6 +806,7 @@ impl App {
                     self.remember();
                     let cell = &mut self.song.patterns[self.pattern].rows[row][id];
                     cell.instrument = id;
+                    cell.primary_only = false;
                     cell.note = Some(60);
                     self.change();
                 }
