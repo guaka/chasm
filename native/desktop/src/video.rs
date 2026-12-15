@@ -262,11 +262,10 @@ impl Deck {
                 1.,
             ))
         } else {
-            let (idx, frame) = player
-                .video_position()
-                .unwrap_or((id, song.instruments[id].video_start as usize * Moment::STEP));
+            let frame = monitor_position(player, id)
+                .unwrap_or(song.instruments[id].video_start as usize * Moment::STEP);
             song.instruments
-                .get(idx)
+                .get(id)
                 .filter(|i| i.kind == Kind::Video)
                 .and_then(|i| {
                     i.video
@@ -469,12 +468,116 @@ pub(super) fn controls(ui: &mut Ui, i: &mut Instrument, frame: Option<usize>) ->
     edit
 }
 
+// Keep the selected monitor pinned when another track starts a clip.
+fn monitor_position(player: &audio::Player, id: usize) -> Option<usize> {
+    let matching = |(instrument, pos)| (instrument == id).then_some(pos);
+    player
+        .audition_video_position()
+        .and_then(matching)
+        .or_else(|| player.track_video_position(id).and_then(matching))
+        .or_else(|| player.video_position().and_then(matching))
+        .or_else(|| {
+            (0..MAX_TRACKS).find_map(|ch| player.track_video_position(ch).and_then(matching))
+        })
+}
+
+fn spare_track(song: &Song) -> Option<usize> {
+    let mut used = [false; MAX_TRACKS];
+    for layer in &song.video_layers {
+        used[layer.track] = true;
+    }
+    for p in &song.patterns {
+        for row in &p.rows {
+            for (ch, cell) in row.iter().enumerate() {
+                if *cell
+                    != (Cell {
+                        instrument: ch,
+                        ..Default::default()
+                    })
+                {
+                    used[ch] = true;
+                    if cell.instrument < MAX_TRACKS {
+                        used[cell.instrument] = true;
+                    }
+                }
+            }
+        }
+    }
+    (0..song.tracks.len())
+        .rev()
+        .filter(|&ch| {
+            let i = &song.instruments[ch];
+            let t = &song.tracks[ch];
+            !used[ch]
+                && i.sample.is_none()
+                && i.video.is_none()
+                && i.video_audio.is_none()
+                && i.device.is_empty()
+                && !t.mute
+                && t.effects.is_empty()
+        })
+        .min_by_key(|&ch| match song.instruments[ch].kind {
+            Kind::Video => 0,
+            Kind::Analog => 1,
+            _ => 2,
+        })
+}
+
+fn load_video(song: &mut Song, id: usize, video: Video, sample: Sample) {
+    let rename = song
+        .tracks
+        .get(id)
+        .is_some_and(|t| t.name == song.instruments[id].name);
+    assign(&mut song.instruments[id], video, sample);
+    if id >= song.tracks.len() {
+        return;
+    }
+    if rename {
+        song.tracks[id].name = song.instruments[id].name.chars().take(16).collect();
+    }
+    song.add_video_layer(id);
+    if let Some(l) = song.video_layers.iter_mut().find(|l| l.track == id) {
+        l.source = LayerSource::Instrument;
+    }
+}
+
 impl App {
     pub(super) fn video_panel(&mut self, ui: &mut Ui) {
         self.deck.poll();
         ui.ctx().request_repaint_after(Duration::from_millis(25));
-        ui.horizontal(|ui| {
-            ui.heading("Video player");
+        ScrollArea::horizontal()
+            .id_salt("loaded clips")
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    label(ui, "VIDEOS");
+                    for (id, i) in self.song.instruments.iter().enumerate() {
+                        if i.kind != Kind::Video || i.video.is_none() {
+                            continue;
+                        }
+                        let active = monitor_position(&self.player, id).is_some();
+                        let name =
+                            format!("{}{:02X}  {}", if active { "▶ " } else { "" }, id, i.name);
+                        if ui
+                            .selectable_label(
+                                self.instrument == id && self.deck.candidate.is_none(),
+                                name,
+                            )
+                            .clicked()
+                        {
+                            self.instrument = id;
+                            self.deck.candidate = None;
+                            if self.deck.audition {
+                                self.player.preview(std::sync::Arc::from([]), 48000);
+                            }
+                            self.deck.audition = false;
+                            self.visuals.selected = Some(id);
+                        }
+                    }
+                    label(ui, "Choose another clip in the browser to add it.");
+                });
+            });
+        ui.horizontal_wrapped(|ui| {
+            label(ui, "TARGET");
             ComboBox::from_id_salt("video target")
                 .width(176.)
                 .selected_text(format!(
@@ -498,52 +601,149 @@ impl App {
                 self.player.stop();
             }
         });
-        let height = (ui.available_height() - 185.).max(125.);
+        let height = (ui.available_height() - 198.).max(125.);
         self.deck
             .screen(ui, &self.player, &self.song, self.instrument, height, true);
-        ScrollArea::vertical().id_salt("video settings").show(ui,|ui|{
-            if let Some(media)=&self.deck.candidate {
-                ui.add(Label::new(format!("{}  ·  {}",media.0.title,media.0.creator)).truncate());
-                let mut load=false;
-                let mut cancel=false;
-                ui.horizontal_wrapped(|ui|{
-                    if ui.button("▶ Preview").clicked(){
-                        self.deck.audition=true;
-                        self.player.preview(media.1.pcm.clone(),media.1.rate);
-                    }
-                    load=accent(ui,&format!("Load video + audio into {:02X}",self.instrument));
-                    cancel=ui.button("Cancel").clicked();
-                });
-                label(ui,"Loading switches this instrument to Video.");
-                credit(ui,&media.0);
-                if cancel || load{
-                    self.player.preview(std::sync::Arc::from([]),48000);
-                    let (video,sample)=*self.deck.candidate.take().unwrap();
-                    if load {
-                        self.remember();
-                        assign(&mut self.song.instruments[self.instrument],video,sample);
-                        let track=self.instrument.min(self.song.tracks.len()-1);
-                        self.song.add_video_layer(track);
-                        if let Some(l)=self.song.video_layers.iter_mut().find(|l|l.track==track){
-                            l.source=if self.instrument==track {LayerSource::Instrument}else{LayerSource::Clip(self.instrument)};
-                        }
-                        self.visuals.selected=Some(track);
-                        self.change();
-                        self.status=format!("Attached clip to instrument {:02X}",self.instrument);
-                    }
+        ScrollArea::vertical()
+            .id_salt("video settings")
+            .show(ui, |ui| self.video_settings(ui));
+    }
+
+    fn video_settings(&mut self, ui: &mut Ui) {
+        if let Some(media) = &self.deck.candidate {
+            ui.add(Label::new(format!("{}  ·  {}", media.0.title, media.0.creator)).truncate());
+            let mut load = None;
+            let mut cancel = false;
+            let spare = spare_track(&self.song);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("▶ Preview").clicked() {
+                    self.deck.audition = true;
+                    self.player.preview(media.1.pcm.clone(), media.1.rate);
                 }
-            } else if self.song.instruments[self.instrument].kind == Kind::Video {
-                let frame=self.player.video_frame().filter(|(id,_)|*id==self.instrument).map(|(_,f)|f);
-                if controls(ui,&mut self.song.instruments[self.instrument],frame){ self.change(); }
-                label(ui,"C-4 plays at original speed in Free mode. Beat lengths follow the song tempo.");
+                if let Some(id) = spare {
+                    if accent(
+                        ui,
+                        &format!("+ Add video on {id:02X} · {}", self.song.tracks[id].name),
+                    ) {
+                        load = Some(id);
+                    }
+                } else {
+                    label(ui, "No unused track available");
+                }
+                if spare != Some(self.instrument)
+                    && ui
+                        .button(format!(
+                            "Replace {:02X} · {}",
+                            self.instrument, self.song.instruments[self.instrument].name
+                        ))
+                        .clicked()
+                {
+                    load = Some(self.instrument);
+                }
+                cancel = ui.button("Cancel").clicked();
+            });
+            label(
+                ui,
+                "Add uses an empty track. Replace changes the sound and picture of the target.",
+            );
+            credit(ui, &media.0);
+            if cancel || load.is_some() {
+                self.player.preview(std::sync::Arc::from([]), 48000);
+                self.deck.audition = false;
+                let (video, sample) = *self.deck.candidate.take().unwrap();
+                if let Some(id) = load {
+                    self.remember();
+                    load_video(&mut self.song, id, video, sample);
+                    self.instrument = id;
+                    self.visuals.selected = Some(id);
+                    self.change();
+                    self.status = format!("Video {id:02X} ready · Add a C-4 to trigger it");
+                }
             }
-        });
+        } else if self.song.instruments[self.instrument].kind == Kind::Video {
+            let id = self.instrument;
+            if id < self.song.tracks.len() && self.song.instruments[id].video.is_some() {
+                let p = &self.song.patterns[self.pattern];
+                let row = self.cursor.row.min(p.track_length(id) - 1);
+                let cell = p.rows[row][id];
+                let empty = cell.note.is_none() && cell.extra_notes.iter().all(Option::is_none);
+                if ui
+                    .add_enabled(
+                        empty,
+                        Button::new(format!(
+                            "Insert C-4 · Pattern {:02X} · Row {row:02X} · Track {id:02X}",
+                            self.pattern
+                        )),
+                    )
+                    .on_disabled_hover_text(
+                        "This row already has a note. Choose another row in F2.",
+                    )
+                    .clicked()
+                {
+                    self.remember();
+                    let cell = &mut self.song.patterns[self.pattern].rows[row][id];
+                    cell.instrument = id;
+                    cell.note = Some(60);
+                    self.change();
+                }
+            }
+            let frame = monitor_position(&self.player, id).map(|pos| pos / Moment::STEP);
+            if controls(ui, &mut self.song.instruments[id], frame) {
+                self.change();
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn adding_two_videos_keeps_separate_instruments_and_layers() {
+        let mut song = Song::blank();
+        let last = song.tracks.len() - 1;
+        song.patterns[0].rows[1][0].note = Some(60);
+        song.patterns[0].rows[1][0].instrument = last;
+        song.add_video_layer(last - 1);
+        let mut ids = Vec::new();
+        for n in [12, 34] {
+            let id = spare_track(&song).unwrap();
+            assert!(id < last - 1 && id != 0);
+            ids.push(id);
+            load_video(
+                &mut song,
+                id,
+                Video {
+                    pixels: vec![n; FRAME].into(),
+                    title: format!("video {n}"),
+                    ..Default::default()
+                },
+                Sample {
+                    rate: 48000,
+                    pcm: vec![0.; 2400].into(),
+                    ..Default::default()
+                },
+            );
+        }
+        assert_ne!(ids[0], ids[1]);
+        assert_eq!(
+            song.instruments[ids[0]].video.as_ref().unwrap().pixels[0],
+            12
+        );
+        assert_eq!(
+            song.instruments[ids[1]].video.as_ref().unwrap().pixels[0],
+            34
+        );
+        assert_eq!(song.video_layers.len(), 3);
+        assert_eq!(song.video_layers[1].track, ids[0]);
+        assert_eq!(song.video_layers[2].track, ids[1]);
+        song.validate().unwrap();
+        for i in 0..song.tracks.len() {
+            song.patterns[0].rows[0][i].note = Some(48);
+        }
+        assert_eq!(spare_track(&song), None);
+    }
+
     #[test]
     fn interpolation_respects_reverse_and_trim() {
         let mut pixels = vec![0; FRAME * 2];

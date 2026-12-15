@@ -99,7 +99,8 @@ Drag in the bottom-right preview or the large scene to position the selected lay
 
 **F9** opens the separate video player. Search [Wikimedia Commons](https://commons.wikimedia.org/) or open a local clip. Each search page shows CC0, CC BY and CC BY-SA matches sorted by duration. Import uses FFmpeg (`brew install ffmpeg` on macOS) and takes up to the first six seconds at 512×288 and 20 fps. Click a title, then Preview. Copy credit includes source and license links. Check the original file page for reuse terms.
 
-- **Load video + audio** switches the target instrument to Video. Notes trigger the clip and its mono soundtrack together. Silent clips stay silent. WAV includes the soundtrack.
+- Choose **+ Add video** to put each clip and soundtrack on its own unused track. **Replace** overwrites the selected instrument. The tabs above the player switch between clips and mark playing videos with ▶.
+- Select each tab and click **Insert C-4** at the same pattern row to start the videos together. You can also sequence them independently in F2. Use F7 to move, size and blend their layers. WAV export includes both soundtracks.
 - Edit the instrument’s frame In and Out points, Loop, Reverse, Pitch and Blend in F9 or the instrument panel. The active instrument clip appears behind the graphics in F7 and the corner preview. Blend controls picture opacity. At zero only the graphics remain. Unassigned browser previews stay in F9. C-4 at zero pitch plays at original speed in Free mode. Choose 2, 4, 8 or 16 beats to fit the trimmed clip to tempo. Changing pitch changes playback speed.
 
 ### Percussion tuning

@@ -197,3 +197,49 @@ fn session_owns_sample_audio_and_preserves_last_good_snapshot() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn two_videos_keep_their_own_soundtracks_offline() -> Result<()> {
+    let dir = tempdir()?;
+    let project = dir.path().join("song/song.json");
+    {
+        let inputs = tempdir()?;
+        let mut song = Song::blank();
+        for ch in [6, 15] {
+            let path = inputs.path().join(format!("{ch}.wav"));
+            let mut wav = hound::WavWriter::create(
+                &path,
+                hound::WavSpec {
+                    channels: 1,
+                    sample_rate: 48000,
+                    bits_per_sample: 16,
+                    sample_format: hound::SampleFormat::Int,
+                },
+            )?;
+            for _ in 0..2400 {
+                wav.write_sample(ch as i16 * 1024)?;
+            }
+            wav.finalize()?;
+            let i = &mut song.instruments[ch];
+            i.kind = engine::Kind::Video;
+            i.sample = Some(fetch_in(inputs.path(), &Item::local(&path))?);
+            i.video = Some(engine::Video {
+                pixels: vec![ch as u8; video::FRAME].into(),
+                ..Default::default()
+            });
+            i.video_end = 1;
+            i.video_loop = ch == 6;
+            song.add_video_layer(ch);
+        }
+        save(&project, &song)?;
+    }
+    let restored = load(&project)?;
+    assert_eq!(restored.video_layers.len(), 2);
+    for ch in [6, 15] {
+        let i = &restored.instruments[ch];
+        assert_eq!(i.video.as_ref().unwrap().pixels[0], ch as u8);
+        assert_eq!(i.sample.as_ref().unwrap().pcm[0], ch as f32 / 32.);
+        assert_eq!(i.video_loop, ch == 6);
+    }
+    Ok(())
+}

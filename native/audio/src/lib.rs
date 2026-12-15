@@ -848,6 +848,26 @@ mod tests {
     }
 
     #[test]
+    fn simultaneous_video_tracks_run_and_release_independently() {
+        let mut song = Song::blank();
+        for id in [6, 15] {
+            song.instruments[id] = clip(Kind::Video);
+            song.instruments[id].video_loop = true;
+            song.add_video_layer(id);
+            song.patterns[0].rows[0][id].note = Some(if id == 6 { 60 } else { 72 });
+        }
+        song.patterns[0].rows[1][6].note = Some(engine::OFF);
+        let (mut rt, mut player) = Runtime::new(song, 48000);
+        player.play(None);
+        rt.fill(&mut [0f32; 2500], 1, Duration::ZERO);
+        assert_eq!(player.track_video(6), Some((6, 1)));
+        assert_eq!(player.track_video(15), Some((15, 2)));
+        rt.fill(&mut [0f32; 4500], 1, Duration::ZERO);
+        assert_eq!(player.track_video(6), None);
+        assert_eq!(player.track_video(15), Some((15, 5)));
+    }
+
+    #[test]
     fn video_preview_uses_trim_reverse_pitch_and_loop_until_stop() {
         let mut song = Song::blank();
         let inst = &mut song.instruments[0];
