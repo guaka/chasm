@@ -1,6 +1,10 @@
 use eframe::egui::{self, *};
 use engine::*;
-use std::{path::PathBuf, sync::mpsc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::mpsc,
+    time::Duration,
+};
 mod editor;
 mod envelope;
 mod glitch;
@@ -64,6 +68,15 @@ enum View {
     Video,
     Order,
     Help,
+}
+
+fn save_defaults(project: Option<&Path>) -> (Option<&Path>, &str) {
+    let directory = project.and_then(Path::parent).filter(|dir| dir.is_dir());
+    let filename = project
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .unwrap_or("song.json");
+    (directory, filename)
 }
 
 enum Completed {
@@ -344,11 +357,14 @@ impl App {
                 }
             }
             "Save" => {
-                if let Some(path) = dialog
+                let (directory, filename) = save_defaults(self.path.as_deref());
+                let mut dialog = dialog
                     .add_filter("Chasm", &["json"])
-                    .set_file_name("song.json")
-                    .save_file()
-                {
+                    .set_file_name(filename);
+                if let Some(dir) = directory {
+                    dialog = dialog.set_directory(dir);
+                }
+                if let Some(path) = dialog.save_file() {
                     let song = self.song.clone();
                     let rev = self.revision;
                     self.job("Saving project", move || {
@@ -746,6 +762,19 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_dialog_uses_current_project_name_and_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("song v2.final.json");
+        assert_eq!(
+            save_defaults(Some(&path)),
+            (Some(dir.path()), "song v2.final.json")
+        );
+        assert_eq!(save_defaults(None), (None, "song.json"));
+        drop(dir);
+        assert_eq!(save_defaults(Some(&path)), (None, "song v2.final.json"));
+    }
 
     fn draw(ctx: &Context, app: &mut App, events: Vec<Event>) {
         let input = RawInput {

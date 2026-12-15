@@ -156,6 +156,7 @@ mod tests {
         {
             let mut app = App::new(&ctx);
             app.restore(file.clone());
+            app.path = Some(path.path().join("Night Drive.json"));
             app.song.patterns[1].rows[3][6].note = Some(54);
             app.song.tracks[6].sends[0] = 0.38;
             app.song.instruments[6].sample_filter = true;
@@ -177,6 +178,10 @@ mod tests {
         }
         let mut reopened = App::new(&ctx);
         reopened.restore(file);
+        assert_eq!(
+            save_defaults(reopened.path.as_deref()),
+            (Some(path.path()), "Night Drive.json")
+        );
         assert_eq!(reopened.player.position(), None);
         assert!(reopened.dirty);
         assert_eq!(reopened.cursor.field, 7);
