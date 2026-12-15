@@ -597,6 +597,8 @@ dependencies = [
  "eframe",
  "egui-wgpu",
  "rfd",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "wgpu",

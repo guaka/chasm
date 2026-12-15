@@ -2,6 +2,8 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+mod controller;
+pub use controller::{Kit, LiveConfig, PadRoute, Scale};
 mod effects;
 mod import;
 use effects::TrackClock;
@@ -62,6 +64,8 @@ pub struct VideoLayer {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Song {
+    #[serde(default)]
+    pub controller: Kit,
     #[serde(default)]
     pub video_layers: Vec<VideoLayer>,
     #[serde(default)]
@@ -183,6 +187,9 @@ impl Pattern {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cell {
+    /// A recorded release for just the first column. Manual OFF releases a chord.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub primary_only: bool,
     pub note: Option<u8>,
     #[serde(default, skip_serializing_if = "empty_chord")]
     pub extra_notes: [Option<u8>; 3],
@@ -197,6 +204,7 @@ fn empty_chord(notes: &[Option<u8>; 3]) -> bool {
 impl Default for Cell {
     fn default() -> Self {
         Self {
+            primary_only: false,
             note: None,
             extra_notes: [None; 3],
             instrument: 0,
@@ -515,6 +523,7 @@ impl Song {
             })
             .collect();
         Self {
+            controller: Kit::default(),
             version: 1,
             bpm: 125.,
             ticks: 6,
@@ -537,6 +546,16 @@ impl Song {
         !t.mute && (t.solo || !self.tracks.iter().any(|t| t.solo))
     }
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.controller.root < 12
+                && self
+                    .controller
+                    .tracks
+                    .iter()
+                    .flatten()
+                    .all(|&ch| ch < self.tracks.len()),
+            "Invalid controller mapping"
+        );
         ensure!(self.version == 1, "Unknown project version");
         ensure!(
             (32.0..=255.).contains(&self.bpm) && (1..=24).contains(&self.ticks),

@@ -5,13 +5,16 @@ use std::{
     sync::mpsc,
     time::Duration,
 };
+mod controller;
 mod editor;
 mod envelope;
 mod glitch;
+mod input;
 mod mixer;
 mod movie;
 mod order;
 mod panels;
+mod recording;
 mod samples;
 mod session;
 mod space;
@@ -63,6 +66,7 @@ fn main() -> eframe::Result {
 
 #[derive(PartialEq, Clone, Copy)]
 enum View {
+    Midi,
     Pattern,
     Mixer,
     Samples,
@@ -94,6 +98,7 @@ struct Presentation {
     entered: bool,
 }
 struct App {
+    input: input::Controller,
     song: Song,
     player: audio::Player,
     view: View,
@@ -152,6 +157,7 @@ impl App {
         Self {
             song,
             player,
+            input: Default::default(),
             view: View::Pattern,
             presentation: None,
             preview_click: None,
@@ -202,6 +208,7 @@ impl App {
     }
     fn undo(&mut self) {
         if let Some(song) = self.undo.pop() {
+            self.reset_input();
             self.song = song;
             self.pattern = self.pattern.min(self.song.patterns.len() - 1);
             self.reset_pattern_cursor();
@@ -304,6 +311,7 @@ impl App {
         }
     }
     fn replace(&mut self, song: Song, path: Option<PathBuf>) {
+        self.reset_input();
         self.player.stop();
         self.status = path.as_ref().map_or_else(
             || "New project".into(),
@@ -622,12 +630,15 @@ impl App {
     }
 
     fn draw(&mut self, ctx: &Context) {
+        self.poll_input();
         self.poll();
-        ctx.request_repaint_after(Duration::from_millis(if self.player.position().is_some() {
-            16
-        } else {
-            70
-        }));
+        ctx.request_repaint_after(Duration::from_millis(
+            if self.player.position().is_some() || self.input.connected {
+                16
+            } else {
+                70
+            },
+        ));
         if ctx.input(|i| i.viewport().close_requested()) {
             if self.job.is_some() {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -642,6 +653,7 @@ impl App {
             }
         }
         if self.show_presentation(ctx) {
+            self.sync_input();
             self.autosave();
             return;
         }
@@ -694,6 +706,7 @@ impl App {
             .frame(panel())
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    self.midi_strip(ui);
                     if self.job.is_some() {
                         ui.spinner();
                         if let Some(movie) = &self.movie {
@@ -747,6 +760,7 @@ impl App {
         CentralPanel::default()
             .frame(Frame::new().fill(INK).inner_margin(12))
             .show(ctx, |ui| match self.view {
+                View::Midi => self.with_preview(ui, true, |app, ui| app.midi_panel(ui)),
                 View::Pattern => self.grid(ui),
                 View::Mixer => self.mixer(ui),
                 View::Samples => self.samples(ui),
@@ -770,6 +784,7 @@ impl App {
             self.visuals.selected = Some(self.cursor.ch);
         }
         // The tracker uses Tab to change tracks. egui also tries to focus a toolbar button.
+        self.sync_input();
         self.autosave();
         if track_tab {
             ctx.memory_mut(|m| m.stop_text_input());

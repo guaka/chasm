@@ -297,6 +297,7 @@ pub fn help(ui: &mut Ui) {
  ("Track + / −","Add a note column for a chord or remove an empty one. Up to four notes per track."),
  ("Track sound","Select a track in F2 and choose Sound. Pasting notes keeps the destination sound."),
  ("F7   Visuals","Choose Horizon, Orbit or Scope per audio layer. Video layers play clips."),
+ ("F10 / Cmd+0","MIDI input, pad routing and knobs. Arm MIDI REC for step or live recording."),
  ("F9   Video","Browse Commons or local clips. Load a clip and its audio onto a Video track."),
  ("Envelopes","Drag A, D and R horizontally. Drag S vertically."),
  ("VL   FX   VV","Enter two hex digits for velocity, effect and value"),

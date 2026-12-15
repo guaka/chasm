@@ -29,6 +29,22 @@ mod imp {
         pub fn add(&self, time: Deadline, delay: Duration) -> Deadline {
             time + (delay.as_nanos() * self.0.denom as u128 / self.0.numer as u128) as u64
         }
+        pub fn instant(&self, time: Deadline) -> std::time::Instant {
+            let now = std::time::Instant::now();
+            if time == 0 {
+                return now;
+            }
+            let host = self.now();
+            let delta = Duration::from_nanos(
+                (time.abs_diff(host) as u128 * self.0.numer as u128 / self.0.denom as u128) as u64,
+            );
+            if time <= host {
+                now.checked_sub(delta)
+            } else {
+                now.checked_add(delta)
+            }
+            .unwrap_or(now)
+        }
     }
 
     pub struct Port {

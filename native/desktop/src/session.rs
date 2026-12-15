@@ -29,6 +29,7 @@ impl App {
             Ok(path) => app.restore(path),
             Err(e) => app.status = format!("Session storage unavailable: {e:#}"),
         }
+        app.start_input();
         app
     }
     fn restore(&mut self, path: PathBuf) {

@@ -1,4 +1,6 @@
 //! CPAL playback and offline mixdown use the same sample-by-sample DSP graph.
+mod live;
+pub use live::{InputSender, LiveEvent, RowStamp};
 mod master;
 mod mixer;
 mod movie;
@@ -26,6 +28,7 @@ use voice::Voice;
 
 enum Command {
     Snapshot(Box<Song>),
+    Live(Box<engine::LiveConfig>),
     Play(Option<usize>),
     QueuePattern(usize),
     Stop,
@@ -53,6 +56,7 @@ struct Metrics {
 }
 
 struct Runtime {
+    live: live::Live,
     commands: Consumer<Command>,
     retired: Producer<Command>,
     metrics: Arc<Metrics>,
@@ -93,9 +97,11 @@ impl Runtime {
         });
         let mut midi = midi::Sink::new();
         midi.update(&song);
+        let (live, controller) = live::Live::new();
         (
             Self {
                 commands,
+                live,
                 retired,
                 metrics: metrics.clone(),
                 mixer: Mixer::new(&song, rate),
@@ -115,6 +121,7 @@ impl Runtime {
             },
             Player {
                 tx,
+                controller,
                 rx,
                 metrics,
                 pending: VecDeque::new(),
@@ -125,6 +132,7 @@ impl Runtime {
     }
 
     fn begin(&mut self, lead: Duration) {
+        self.live.block = Instant::now() + lead;
         self.midi.begin_block(lead, self.rate);
         // Return ownership of both old songs and previews to the UI for
         // destruction. Reserve space *before* taking the corresponding command.
@@ -133,12 +141,14 @@ impl Runtime {
                 break;
             };
             match &mut cmd {
+                Command::Live(config) => self.configure_live(**config),
                 Command::Snapshot(song) => {
                     std::mem::swap(song, &mut self.song);
                     self.mixer.update(&self.song);
                     self.midi.update(&self.song);
                 }
                 Command::Play(pattern) => {
+                    self.reset_live(true);
                     if self.transport.is_some() {
                         self.midi.stop();
                     }
@@ -153,6 +163,7 @@ impl Runtime {
                     }
                 }
                 Command::Stop => {
+                    self.reset_live(true);
                     if self.transport.take().is_some() {
                         self.mixer.release();
                         self.tail_frames = self.rate * 30;
@@ -193,6 +204,7 @@ impl Runtime {
             // Only this thread can consume the reserved slot.
             assert!(self.retired.push(cmd).is_ok());
         }
+        self.process_input();
     }
 
     fn advance(&mut self, frame: usize) {
@@ -214,6 +226,7 @@ impl Runtime {
             self.midi.tick(frame, &self.song, tick);
             self.mixer.tick(&self.song, tick);
             if tick.tick == 0 {
+                self.live.row(tick, frame, self.rate);
                 let order = self.transport.as_ref().and_then(Transport::order_position);
                 self.metrics
                     .order
@@ -255,7 +268,7 @@ impl Runtime {
                 * self
                     .audition
                     .render_at(&self.song.instruments, self.song.bpm);
-            let mix = if self.transport.is_some() {
+            let mix = if self.transport.is_some() || self.mixer.has_live() {
                 self.mixer.render(&self.song)
             } else if self.tail_frames != 0 {
                 // Keep the entire routing graph alive so that e.g. a delayed
@@ -371,6 +384,7 @@ impl Runtime {
             // on the same 48 kHz timeline. Pure MIDI skips the audio graph.
             if (self.cursor as usize) < self.preview.len()
                 || self.audition.active()
+                || self.mixer.has_live()
                 || (self.transport.is_some()
                     && self.song.instruments.iter().any(|i| i.video.is_some()))
             {
@@ -395,6 +409,7 @@ impl Runtime {
 }
 
 pub struct Player {
+    controller: live::Controller,
     pub status: String,
     stream: Option<cpal::Stream>,
     metrics: Arc<Metrics>,
