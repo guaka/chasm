@@ -126,7 +126,7 @@ impl Lane {
             .map(|v| v.0)
     }
     fn instrument_for(&self, cell: &Cell, ch: usize) -> usize {
-        if has_pitch(cell) || cell.instrument != ch {
+        if has_pitch(cell) {
             cell.instrument
         } else {
             self.instrument.unwrap_or(ch)
@@ -417,6 +417,21 @@ impl App {
         self.cursor.transpose.revision = Some(self.revision);
     }
 
+    pub(super) fn sync_instrument(&mut self) {
+        let pattern = &self.song.patterns[self.pattern];
+        let ch = self.cursor.ch;
+        self.instrument = Lane::new(pattern, ch, self.show_instruments, 0.)
+            .instrument_for(&pattern.rows[self.cursor.row][ch], ch);
+    }
+
+    pub(super) fn reset_pattern_cursor(&mut self) {
+        self.cursor = Cursor {
+            ch: self.cursor.ch.min(self.song.tracks.len() - 1),
+            ..Default::default()
+        };
+        self.sync_instrument();
+    }
+
     fn copy(&mut self) {
         let (a, b, c, d) = self.cursor.bounds();
         self.clip = self.song.patterns[self.pattern].rows[a..=b]
@@ -431,10 +446,20 @@ impl App {
         }
         self.remember();
         let pattern = &mut self.song.patterns[self.pattern];
+        // Resolve once before overwriting any of the destination's notes.
+        let lanes: Vec<_> = (self.cursor.ch..self.song.tracks.len())
+            .take(self.clip[0].len())
+            .map(|ch| Lane::new(pattern, ch, self.show_instruments, 0.))
+            .collect();
         for (r, data) in (self.cursor.row..pattern.rows.len()).zip(&self.clip) {
             for (ch, src) in (self.cursor.ch..self.song.tracks.len()).zip(data) {
                 if r < pattern.track_length(ch) {
-                    pattern.rows[r][ch] = *src;
+                    let lane = &lanes[ch - self.cursor.ch];
+                    let mut cell = *src;
+                    if !lane.fields.iter().any(|&(id, _)| id == 1) {
+                        cell.instrument = lane.instrument.unwrap_or(ch);
+                    }
+                    pattern.rows[r][ch] = cell;
                     pattern.note_columns[ch] = pattern.note_columns[ch].max(note_count(src));
                 }
             }
@@ -531,7 +556,7 @@ impl App {
                 return;
             };
             // The whole chord shares its instrument and velocity.
-            if n != OFF && (field == 0 || !has_pitch(&cell)) {
+            if n != OFF && !has_pitch(&cell) {
                 cell.instrument = self.instrument;
             }
             if field == 0 && n == OFF {
@@ -586,7 +611,7 @@ impl App {
             && p < self.song.patterns.len()
         {
             self.pattern = p;
-            self.cursor = Cursor::default();
+            self.reset_pattern_cursor();
         }
         ui.horizontal_wrapped(|ui| {
             label(ui, "PAT");
@@ -597,7 +622,7 @@ impl App {
                     .hexadecimal(2, false, true),
             );
             if self.pattern != old {
-                self.cursor = Cursor::default();
+                self.reset_pattern_cursor();
                 self.follow = false;
             }
             self.new_pattern_button(ui);
@@ -707,9 +732,12 @@ impl App {
                         .select(response.dragged() || ui.input(|i| i.modifiers.shift));
                     self.cursor.scroll = false;
                     self.cursor.row = row.min(pattern.track_length(ch) - 1);
+                    let cell = &rows[self.cursor.row][ch];
+                    if ch != self.cursor.ch || has_pitch(cell) {
+                        self.instrument = lanes[ch].instrument_for(cell, ch);
+                    }
                     self.cursor.ch = ch;
                     self.cursor.field = field;
-                    self.instrument = lanes[ch].instrument_for(&rows[self.cursor.row][ch], ch);
                 }
                 for (r, row) in rows.iter().enumerate().take(last).skip(first) {
                     let y = origin.y + r as f32 * ROW;
@@ -1110,6 +1138,7 @@ mod tests {
         pattern.rows[1][0].note = Some(OFF);
         let lane = Lane::new(&pattern, 0, false, 12.);
         assert_eq!(lane.hit(48.), Some(2));
+        pattern.rows[2][0].instrument = 4;
         assert_eq!(lane.instrument_for(&pattern.rows[2][0], 0), 7);
         assert_eq!(Lane::new(&pattern, 0, true, 12.).hit(48.), Some(1));
         pattern.rows[2][0].extra_notes[2] = Some(67);
@@ -1169,6 +1198,9 @@ mod tests {
         assert_eq!(chord.extra_notes, [Some(52), Some(55), Some(59)]);
         app.copy();
         app.edit(Key::Tab, false, false);
+        app.paste();
+        assert_eq!(app.song.patterns[0].rows[0][1].instrument, 1);
+        app.show_instruments = true;
         app.paste();
         assert_eq!(app.song.patterns[0].note_columns[1], 4);
         assert_eq!(app.song.patterns[0].rows[0][1], chord);

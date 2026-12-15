@@ -77,6 +77,7 @@ struct App {
     view: View,
     pattern: usize,
     instrument: usize,
+    browser_target: Option<usize>,
     cursor: Cursor,
     undo: Vec<Song>,
     clip: Vec<Vec<Cell>>,
@@ -130,6 +131,7 @@ impl App {
             view: View::Pattern,
             pattern: 0,
             instrument: 0,
+            browser_target: None,
             cursor: Cursor::default(),
             undo: vec![],
             clip: vec![],
@@ -176,7 +178,7 @@ impl App {
         if let Some(song) = self.undo.pop() {
             self.song = song;
             self.pattern = self.pattern.min(self.song.patterns.len() - 1);
-            self.cursor = Cursor::default();
+            self.reset_pattern_cursor();
             self.change();
         }
     }
@@ -265,7 +267,8 @@ impl App {
         self.undo.clear();
         self.clip.clear();
         self.pattern = 0;
-        self.instrument = 0;
+        self.browser_target = None;
+        self.sync_instrument();
         self.player.update(self.song.clone());
         self.path = path;
         self.dirty = false;
@@ -544,6 +547,14 @@ impl App {
                     });
                 });
             });
+        // The media panels share the inspector but have their own load target.
+        let browsing = matches!(self.view, View::Video | View::Samples);
+        let entry = self.instrument;
+        if browsing {
+            self.instrument = self.browser_target.take().unwrap_or(entry);
+        } else {
+            self.browser_target = None;
+        }
         if self.view == View::Video {
             SidePanel::right("clip browser")
                 .default_width(292.)
@@ -576,6 +587,10 @@ impl App {
                 View::Video => self.video_panel(ui),
                 View::Help => self.with_preview(ui, true, |_, ui| panels::help(ui)),
             });
+        if browsing {
+            self.browser_target = Some(self.instrument);
+            self.instrument = entry;
+        }
         if self.pattern != previous_pattern && !self.follow && self.player.position().is_some() {
             self.player.queue_pattern(self.pattern);
             self.queued_pattern = Some(self.pattern);
@@ -618,6 +633,35 @@ mod tests {
             repeat: false,
             modifiers: Modifiers::NONE,
         }
+    }
+
+    #[test]
+    #[ignore = "Opens the default audio device"]
+    fn pattern_copy_and_browsing_keep_the_track_instrument() {
+        let ctx = Context::default();
+        let mut app = App::new(&ctx);
+        app.replace(Song::blank(), None);
+        app.cursor.ch = 3;
+        app.cursor.row = 4;
+        app.song.patterns[0].rows[4][3].note = Some(48);
+        app.song.patterns[0].rows[4][3].instrument = 7;
+        app.sync_instrument();
+        app.duplicate_pattern();
+        assert_eq!(
+            (app.pattern, app.cursor.ch, app.cursor.row, app.instrument),
+            (1, 3, 0, 7)
+        );
+        app.view = View::Video;
+        app.browser_target = Some(2);
+        draw(&ctx, &mut app, vec![]);
+        assert_eq!(app.browser_target, Some(2));
+        draw(&ctx, &mut app, vec![key(Key::F2), key(Key::Z)]);
+        assert_eq!(app.song.patterns[1].rows[0][3].instrument, 7);
+        assert!(app.song.patterns[1].rows[0][3].note.is_some());
+        assert_eq!(app.song.patterns[0].rows[0][3].note, None);
+        app.undo();
+        app.undo();
+        assert_eq!((app.pattern, app.cursor.ch, app.instrument), (0, 3, 7));
     }
 
     #[test]

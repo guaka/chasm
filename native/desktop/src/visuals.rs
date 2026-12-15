@@ -339,7 +339,7 @@ impl App {
                 edit = true;
             }
             if ui.small_button("Choose clip  F9").clicked() {
-                self.instrument = layer.track;
+                self.browser_target = Some(layer.track);
                 self.view = View::Video;
             }
         });

@@ -47,6 +47,8 @@ The script generates the icon from `desktop/Chasm.png` and uses a local ad-hoc s
 | F1 | Show keyboard and effect reference |
 | Cmd/Ctrl + 1 through 9 | Invoke F1 through F9 without Fn |
 
+**+** beside PAT duplicates the current pattern and selects the independent copy. Use **F6 → + New** for a blank pattern. Neither action adds a song step. Pasting into a track with hidden IN keeps its sound. Enable **Show IN** to paste instrument numbers too. Editing an existing pitch keeps its instrument. Use IN to change it.
+
 Track, instrument, row and pattern IDs are hexadecimal and start at 00. Type two hex digits in IN, VL, FX and VV for instrument, velocity (00–7F), command and parameter. Set STEP to zero to stay on the same row. Click **+** on a track header to add up to three more note columns. Set STEP to 0 and use the arrow keys to enter a chord across one row. All four notes share the row’s instrument, volume and effect. New notes replace only their own columns. Blank columns let earlier notes ring, so you can change the bass under a held chord. A semicolon in the first note column releases the entire chord, while a semicolon in an extra column releases only that voice. Use **−** to remove an empty final column. **Show IN** reveals instrument numbers everywhere. Tracks using more than one instrument in a pattern show IN automatically.
 
 | FX | VV |

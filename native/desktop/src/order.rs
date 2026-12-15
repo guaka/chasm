@@ -286,23 +286,27 @@ fn card(ui: &mut Ui, height: f32, selected: bool, playing: bool, sense: Sense) -
 
 impl App {
     pub(super) fn new_pattern_button(&mut self, ui: &mut Ui) {
-        let enabled = Edit::New.enabled(&self.song, self.pattern, 0);
+        let enabled = Edit::Duplicate.enabled(&self.song, self.pattern, 0);
         if ui
             .add_enabled(enabled, Button::new("+"))
-            .on_hover_text("Create a blank pattern with the same row count")
+            .on_hover_text("Duplicate this pattern (F6 → + New for a blank pattern)")
             .on_disabled_hover_text("Pattern limit reached (256)")
             .clicked()
         {
-            self.remember();
-            let (pattern, _) = Edit::New.apply(&mut self.song, self.pattern, 0);
-            self.select_pool(pattern);
-            self.change();
+            self.duplicate_pattern();
         }
+    }
+
+    pub(super) fn duplicate_pattern(&mut self) {
+        self.remember();
+        let (pattern, _) = Edit::Duplicate.apply(&mut self.song, self.pattern, 0);
+        self.select_pool(pattern);
+        self.change();
     }
 
     fn select_pool(&mut self, pattern: usize) {
         self.pattern = pattern;
-        self.cursor = Cursor::default();
+        self.reset_pattern_cursor();
         self.follow = false;
     }
 
@@ -725,7 +729,13 @@ mod tests {
         s.bpm = 120.;
         s.ticks = 6;
         s.patterns[0].rows[0][0].note = Some(60);
+        s.patterns[0].track_lengths[0] = 5;
+        s.patterns[0].note_columns[0] = 3;
+        let order = s.order.clone();
         Edit::Duplicate.apply(&mut s, 0, 0);
+        assert_eq!(s.order, order);
+        assert_eq!(s.patterns[1].track_length(0), 5);
+        assert_eq!(s.patterns[1].note_columns[0], 3);
         assert_eq!(s.patterns[1].rows[0][0].note, Some(60));
         s.patterns[1].rows[0][0].note = Some(63);
         assert_eq!(s.patterns[0].rows[0][0].note, Some(60));
