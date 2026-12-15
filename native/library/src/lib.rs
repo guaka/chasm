@@ -1,6 +1,7 @@
 //! Blocking library operations. Call from the desktop's background workers.
 mod decode;
 mod openverse;
+pub mod video;
 pub use openverse::search;
 
 use anyhow::{Context, Result, ensure};

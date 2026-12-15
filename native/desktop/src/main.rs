@@ -6,6 +6,7 @@ mod mixer;
 mod panels;
 mod samples;
 mod session;
+mod visuals;
 use editor::Cursor;
 use samples::Browser;
 
@@ -39,7 +40,13 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Chasm Native",
         options,
-        Box::new(|cc| Ok(Box::new(App::resume(&cc.egui_ctx)))),
+        Box::new(|cc| {
+            let mut app = App::resume(&cc.egui_ctx);
+            if std::env::args().any(|arg| arg == "--visuals") {
+                app.view = View::Visuals;
+            }
+            Ok(Box::new(app))
+        }),
     )
 }
 
@@ -48,6 +55,7 @@ enum View {
     Pattern,
     Mixer,
     Samples,
+    Visuals,
     Order,
     Help,
 }
@@ -75,6 +83,8 @@ struct App {
     status: String,
     devices: Vec<String>,
     browser: Browser,
+    visuals: visuals::Stage,
+    show_instruments: bool,
     job: Option<mpsc::Receiver<anyhow::Result<Completed>>>,
     path: Option<PathBuf>,
     revision: u64,
@@ -124,6 +134,8 @@ impl App {
             status: "Demo  /  Glass Circuit".into(),
             devices: midi::devices(),
             browser: Browser::default(),
+            visuals: Default::default(),
+            show_instruments: false,
             job: None,
             path: None,
             revision: 0,
@@ -370,6 +382,7 @@ impl App {
                 ("F3  Mixer", View::Mixer),
                 ("F4  Samples", View::Samples),
                 ("F6  Order", View::Order),
+                ("F7  Visuals", View::Visuals),
                 ("F1  Keys", View::Help),
             ] {
                 let text = RichText::new(name).color(if self.view == view { LIME } else { MUTED });
@@ -520,6 +533,7 @@ impl App {
                 View::Mixer => self.mixer(ui),
                 View::Samples => self.samples(ui),
                 View::Order => self.order(ui),
+                View::Visuals => self.visuals.draw(ui, &self.player),
                 View::Help => panels::help(ui),
             });
         // The tracker uses Tab to change tracks. egui also tries to focus a toolbar button.
@@ -620,6 +634,7 @@ mod tests {
         app.undo();
         assert_eq!(app.song.patterns[0].rows[21][1].note, None);
         for view in [
+            View::Visuals,
             View::Mixer,
             View::Order,
             View::Samples,

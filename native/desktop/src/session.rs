@@ -41,7 +41,9 @@ impl App {
                 self.cursor.row = editor
                     .row
                     .min(self.song.patterns[self.pattern].track_length(self.cursor.ch) - 1);
-                self.cursor.field = editor.field.min(4);
+                self.cursor.field = editor.field;
+                self.cursor
+                    .reconcile(&self.song.patterns[self.pattern], self.show_instruments);
                 self.octave = editor.octave.min(8);
                 self.step = editor.step.min(16);
                 self.song_mode = editor.song_mode;
@@ -161,6 +163,8 @@ mod tests {
             app.pattern = 1;
             app.instrument = 6;
             app.step = 4;
+            app.song.patterns[1].note_columns[6] = 4;
+            app.cursor.field = 7;
             app.cursor.row = 3;
             app.cursor.ch = 6;
             app.change();
@@ -175,6 +179,7 @@ mod tests {
         reopened.restore(file);
         assert_eq!(reopened.player.position(), None);
         assert!(reopened.dirty);
+        assert_eq!(reopened.cursor.field, 7);
         assert_eq!(reopened.song.bpm, 140.);
         assert_eq!(reopened.song.patterns[1].rows[3][6].note, Some(54));
         assert_eq!(reopened.song.tracks[6].sends[0], 0.38);

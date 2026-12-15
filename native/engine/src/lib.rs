@@ -61,7 +61,12 @@ pub struct Pattern {
     /// Zero follows the master. Longer lanes extend storage, not the song.
     #[serde(default)]
     pub track_lengths: [u16; MAX_TRACKS],
+    #[serde(default = "single_columns")]
+    pub note_columns: [u8; MAX_TRACKS],
     pub rows: Vec<Vec<Cell>>,
+}
+fn single_columns() -> [u8; MAX_TRACKS] {
+    [1; MAX_TRACKS]
 }
 impl Pattern {
     pub fn length(&self) -> usize {
@@ -91,6 +96,7 @@ impl Pattern {
     pub fn new(rows: usize, tracks: usize) -> Self {
         Self {
             master_rows: None,
+            note_columns: single_columns(),
             track_lengths: [0; MAX_TRACKS],
             rows: vec![
                 (0..tracks)
@@ -107,15 +113,21 @@ impl Pattern {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cell {
     pub note: Option<u8>,
+    #[serde(default, skip_serializing_if = "empty_chord")]
+    pub extra_notes: [Option<u8>; 3],
     pub instrument: usize,
     pub volume: u8,
     pub fx: u8,
     pub value: u8,
 }
+fn empty_chord(notes: &[Option<u8>; 3]) -> bool {
+    notes.iter().all(Option::is_none)
+}
 impl Default for Cell {
     fn default() -> Self {
         Self {
             note: None,
+            extra_notes: [None; 3],
             instrument: 0,
             volume: 100,
             fx: 0,
@@ -396,11 +408,16 @@ impl Song {
                     && p.track_lengths.iter().all(|&n| n as usize <= p.rows.len()),
                 "Invalid track lengths"
             );
+            ensure!(
+                p.note_columns.iter().all(|n| (1..=4).contains(n)),
+                "Invalid note column count"
+            );
             for row in &p.rows {
                 ensure!(
                     row.len() == self.tracks.len()
                         && row.iter().all(|c| c.instrument < self.instruments.len()
                             && c.note.unwrap_or(0) <= OFF
+                            && c.extra_notes.iter().flatten().all(|&n| n <= OFF)
                             && c.volume < 128),
                     "Invalid pattern cell"
                 );

@@ -32,6 +32,9 @@ enum Command {
 
 #[derive(Default)]
 struct Metrics {
+    scope: [[AtomicU32; 16]; 16],
+    scope_end: AtomicUsize,
+    beats: AtomicU32,
     position: AtomicUsize,
     rows: [AtomicUsize; engine::MAX_TRACKS],
     peak: AtomicU32,
@@ -54,6 +57,8 @@ struct Runtime {
     increment: f64,
     audition: Voice,
     gate: u32,
+    samples: usize,
+    beats: f64,
 }
 
 impl Runtime {
@@ -78,6 +83,8 @@ impl Runtime {
                 increment: 1.,
                 audition: Voice::new(rate),
                 gate: 0,
+                samples: 0,
+                beats: 0.,
             },
             Player {
                 tx,
@@ -109,6 +116,7 @@ impl Runtime {
                         self.midi.stop();
                     }
                     self.mixer.reset();
+                    self.beats = 0.;
                     self.transport = Some(Transport::new(*pattern));
                 }
                 Command::Stop => {
@@ -145,6 +153,9 @@ impl Runtime {
     }
 
     fn advance(&mut self, frame: usize) {
+        if self.transport.is_some() {
+            self.beats += self.song.bpm / (60. * self.rate as f64);
+        }
         if self.gate > 0 {
             self.gate -= 1;
             if self.gate == 0 {
@@ -192,6 +203,11 @@ impl Runtime {
                 [0.; 2]
             };
             let [l, r] = mix.map(|v| (v + monitor).clamp(-0.99, 0.99));
+            if self.samples.is_multiple_of(4) {
+                let i = self.samples / 4 % 256;
+                self.metrics.scope[i / 16][i % 16].store(((l + r) * 0.5).to_bits(), Relaxed);
+            }
+            self.samples = self.samples.wrapping_add(1);
             peak = peak.max(l.abs()).max(r.abs());
             out[0] = T::from_sample(if channels == 1 { (l + r) * 0.5 } else { l });
             if channels > 1 {
@@ -211,6 +227,12 @@ impl Runtime {
                 Relaxed,
             );
         }
+        self.metrics
+            .scope_end
+            .store(self.samples.div_ceil(4) % 256, Relaxed);
+        self.metrics
+            .beats
+            .store((self.beats as f32).to_bits(), Relaxed);
         self.metrics.peak.store(peak.to_bits(), Relaxed);
         // Update once per block with instant attack and an exponential falloff.
         let decay = (-8. * buffer.len() as f32 / (channels as f32 * self.rate as f32)).exp();
@@ -234,6 +256,9 @@ impl Runtime {
             }
             next += step;
             self.begin(next.saturating_duration_since(now));
+            self.metrics
+                .beats
+                .store((self.beats as f32).to_bits(), Relaxed);
             for frame in 0..96 {
                 self.advance(frame);
             }
@@ -369,6 +394,16 @@ impl Player {
     }
     pub fn reduction(&self) -> [f32; 4] {
         std::array::from_fn(|i| f32::from_bits(self.metrics.reduction[i].load(Relaxed)))
+    }
+    pub fn visual_signal(&self) -> ([f32; 256], f32) {
+        let start = self.metrics.scope_end.load(Relaxed);
+        (
+            std::array::from_fn(|offset| {
+                let i = (start + offset) % 256;
+                f32::from_bits(self.metrics.scope[i / 16][i % 16].load(Relaxed))
+            }),
+            f32::from_bits(self.metrics.beats.load(Relaxed)),
+        )
     }
     pub fn meter(&self) -> f32 {
         f32::from_bits(self.metrics.peak.load(Relaxed))
@@ -524,6 +559,25 @@ mod tests {
         player.play(None);
         rt.fill(&mut out, 1, Duration::ZERO);
         assert!(out[0] > 0. && out[1..].iter().all(|&x| x == 0.));
+    }
+
+    #[test]
+    fn visual_clock_tracks_audio_and_restart() {
+        let mut song = Song::blank();
+        song.bpm = 120.;
+        song.patterns[0].rows[0][0].note = Some(36);
+        let (mut rt, mut player) = Runtime::new(song, 48000);
+        player.play(None);
+        let mut buffer = vec![0f32; 24000];
+        rt.fill(&mut buffer, 1, Duration::ZERO);
+        let (signal, beats) = player.visual_signal();
+        assert_eq!(beats, 1.);
+        for (i, sample) in signal.iter().enumerate() {
+            assert_eq!(*sample, buffer[24000 - 1024 + i * 4]);
+        }
+        player.play(None);
+        rt.fill(&mut buffer[..6000], 1, Duration::ZERO);
+        assert_eq!(player.visual_signal().1, 0.25);
     }
 
     #[test]

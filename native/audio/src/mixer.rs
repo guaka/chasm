@@ -1,5 +1,5 @@
 use crate::{master::Master, voice::Voice};
-use engine::{Cell, FxKind, MAX_TRACKS, Song, Track};
+use engine::{Cell, FxKind, Kind, MAX_TRACKS, OFF, Song, Track};
 
 // An insert has a fixed memory budget. Taps older than 'valid' read as zero
 // after a patch change, so clearing state never touches a full delay line.
@@ -78,7 +78,9 @@ impl Insert {
 }
 
 struct Lane {
-    voice: Voice,
+    // Preallocate off the audio thread, then visit only sounding slots.
+    voices: [Voice; 4],
+    active: u8,
     inserts: [Insert; 4],
     automation: [Option<f32>; 6],
 }
@@ -86,7 +88,8 @@ struct Lane {
 impl Lane {
     fn new(rate: u32) -> Self {
         Self {
-            voice: Voice::new(rate),
+            voices: std::array::from_fn(|_| Voice::new(rate)),
+            active: 0,
             inserts: std::array::from_fn(|_| Insert::new(rate)),
             automation: [None; 6],
         }
@@ -99,19 +102,68 @@ impl Lane {
             7..=8 => self.automation[(cell.fx - 3) as usize] = Some(param),
             _ => (),
         }
-        match cell.note {
-            Some(128..) => self.voice.off(),
-            Some(_) => {
-                if let Some(inst) = song.instruments.get(cell.instrument) {
-                    self.voice.start(cell, inst);
+        if cell.note == Some(OFF) {
+            self.release();
+            return;
+        }
+        let notes = std::iter::once(cell.note).chain(cell.extra_notes);
+        for (slot, note) in notes.enumerate() {
+            let voice = &mut self.voices[slot];
+            match note {
+                Some(OFF..) => voice.off(),
+                Some(_) => {
+                    if let Some(inst) = song.instruments.get(cell.instrument)
+                        && inst.kind != Kind::Midi
+                    {
+                        voice.start(Cell { note, ..cell }, inst);
+                        self.active |= 1 << slot;
+                    } else {
+                        // Hardware events are scheduled separately by the MIDI sink.
+                        voice.instrument = None;
+                        self.active &= !(1 << slot);
+                    }
                 }
+                None if cell.note.is_some() => {
+                    // A fresh main note replaces the entire previous chord.
+                    voice.instrument = None;
+                    self.active &= !(1 << slot);
+                }
+                None => {}
             }
-            None => (),
+        }
+    }
+
+    fn silence(&mut self) {
+        self.active = 0;
+        for voice in &mut self.voices {
+            voice.instrument = None;
+        }
+    }
+
+    fn release(&mut self) {
+        for voice in &mut self.voices {
+            voice.off();
+        }
+    }
+
+    fn retrigger(&mut self, song: &Song, volume: u16) {
+        for voice in &mut self.voices {
+            voice.retrigger(&song.instruments, volume);
         }
     }
 
     fn render(&mut self, track: &Track, song: &Song, sends: &mut [f32; 2]) -> [f32; 2] {
-        let mut x = self.voice.render(&song.instruments);
+        let mut x = 0.;
+        let mut remaining = self.active;
+        while remaining != 0 {
+            let slot = remaining.trailing_zeros() as usize;
+            remaining &= remaining - 1;
+            let voice = &mut self.voices[slot];
+            x += voice.render(&song.instruments);
+            if voice.instrument.is_none() {
+                self.active &= !(1 << slot);
+            }
+        }
         for (i, (fx, unit)) in track.effects.iter().zip(&mut self.inserts).enumerate() {
             x = unit.process(
                 x,
@@ -158,7 +210,7 @@ impl Mixer {
         self.master.reset();
         self.reduction = [0.; 4];
         for lane in &mut self.lanes {
-            lane.voice.instrument = None;
+            lane.silence();
             lane.automation = [None; 6];
             for fx in &mut lane.inserts {
                 fx.kind = None;
@@ -178,7 +230,7 @@ impl Mixer {
                 .get(index)
                 .is_some_and(|t| !t.mute && (!solo || t.solo));
             if !self.audible[index] {
-                lane.voice.instrument = None;
+                lane.silence();
             }
         }
     }
@@ -193,14 +245,14 @@ impl Mixer {
                 lane.row(rows[tick.track_rows[i] as usize][i], song);
             }
             if let Some(volume) = tick.retriggers[i] {
-                lane.voice.retrigger(&song.instruments, volume);
+                lane.retrigger(song, volume);
             }
         }
     }
 
     pub fn release(&mut self) {
         for lane in &mut self.lanes {
-            lane.voice.off();
+            lane.release();
         }
     }
 
@@ -220,5 +272,118 @@ impl Mixer {
         stereo[0] = (stereo[0] + delay + 0.8 * room) * song.master;
         stereo[1] = (stereo[1] + room + 0.8 * delay) * song.master;
         self.master.process(stereo, &mut self.reduction)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine::{Instrument, RETRIG, Sample, Transport};
+
+    fn sampler() -> Song {
+        let mut song = Song::blank();
+        song.tracks[0].volume = 1.;
+        song.master = 1.;
+        song.instruments[0] = Instrument {
+            sample: Some(Sample {
+                rate: 48000,
+                pcm: (1..=16).map(|n| n as f32 / 64.).collect(),
+                ..Default::default()
+            }),
+            looping: true,
+            release: 0.,
+            ..Instrument::preset(Kind::Sampler)
+        };
+        song
+    }
+
+    fn chord() -> Cell {
+        Cell {
+            note: Some(60),
+            extra_notes: [Some(72), Some(84), Some(96)],
+            volume: 127,
+            ..Cell::default()
+        }
+    }
+
+    #[test]
+    fn four_pitches_mix_and_retrigger_on_the_same_tick() {
+        let mut song = sampler();
+        song.patterns[0].rows[0][0] = Cell {
+            fx: RETRIG,
+            value: 1,
+            ..chord()
+        };
+        let mut mixer = Mixer::new(&song, 48000);
+        let mut clock = Transport::new(None);
+        let tick = clock.advance(&song, 48000).unwrap();
+        mixer.tick(&song, tick);
+        assert_eq!(mixer.render(&song), [4. / 64.; 2]);
+        // Four independent sample cursors advance by 1, 2, 4 and 8 frames.
+        assert_eq!(mixer.render(&song), [19. / 64.; 2]);
+        let tick = (0..48000)
+            .find_map(|_| clock.advance(&song, 48000))
+            .expect("second tick");
+        assert_eq!(tick.retriggers[0], Some(256));
+        mixer.tick(&song, tick);
+        assert_eq!(mixer.render(&song), [4. / 64.; 2]);
+    }
+
+    #[test]
+    fn sparse_edits_release_one_slot_and_main_note_replaces_chord() {
+        let song = sampler();
+        let mut lane = Lane::new(48000);
+        let render = |lane: &mut Lane| lane.render(&song.tracks[0], &song, &mut [0.; 2]);
+        lane.row(chord(), &song);
+        render(&mut lane);
+        lane.row(
+            Cell {
+                extra_notes: [None, Some(OFF), None],
+                ..Cell::default()
+            },
+            &song,
+        );
+        render(&mut lane);
+        render(&mut lane);
+        assert_eq!(lane.active, 0b1011);
+        lane.row(
+            Cell {
+                note: Some(60),
+                volume: 127,
+                ..Cell::default()
+            },
+            &song,
+        );
+        assert_eq!(render(&mut lane), [1. / 64.; 2]);
+        assert_eq!(lane.active, 1);
+        lane.row(
+            Cell {
+                note: Some(OFF),
+                ..Cell::default()
+            },
+            &song,
+        );
+        render(&mut lane);
+        assert_eq!(render(&mut lane), [0.; 2]);
+        lane.row(
+            Cell {
+                extra_notes: [None, None, Some(60)],
+                volume: 127,
+                ..Cell::default()
+            },
+            &song,
+        );
+        assert_eq!(render(&mut lane), [1. / 64.; 2]);
+        assert_eq!(lane.active, 0b1000);
+        lane.row(
+            Cell {
+                note: Some(OFF),
+                ..Cell::default()
+            },
+            &song,
+        );
+        render(&mut lane);
+        assert_eq!(render(&mut lane), [0.; 2]);
+        assert_eq!(lane.active, 0);
     }
 }

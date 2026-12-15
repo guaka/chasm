@@ -180,6 +180,19 @@ struct Route {
     sounding: bool,
 }
 
+// Keep the route that started each voice. Extra notes can be entered later
+// using a different instrument, channel, or even output device.
+type Chord = [Option<Route>; 4];
+
+fn sounding(chord: &Chord, route: &Route) -> bool {
+    chord.iter().flatten().any(|other| {
+        other.sounding
+            && other.key == route.key
+            && other.channel == route.channel
+            && other.device == route.device
+    })
+}
+
 pub struct Sink {
     worker: Option<thread::JoinHandle<()>>,
     queue: Producer<Message>,
@@ -187,7 +200,7 @@ pub struct Sink {
     clock: Clock,
     block: Deadline,
     sample_rate: u32,
-    routes: [Option<Route>; MAX_TRACKS],
+    routes: [Chord; MAX_TRACKS],
     audition: Option<(Device, u8, u8)>,
     clocks: [Option<Device>; MAX_TRACKS],
     playing: bool,
@@ -230,7 +243,7 @@ impl Sink {
                 clock,
                 sample_rate: 48000,
                 audition: None,
-                routes: [None; MAX_TRACKS],
+                routes: [[None; 4]; MAX_TRACKS],
                 clocks: [None; MAX_TRACKS],
                 playing: false,
             },
@@ -259,7 +272,7 @@ impl Sink {
     pub fn stop(&mut self) {
         self.generation.fetch_add(1, Ordering::Release);
         self.audition = None;
-        self.routes.fill(None);
+        self.routes.fill([None; 4]);
         self.clocks.fill(None);
         self.playing = false;
     }
@@ -290,12 +303,41 @@ impl Sink {
         }
     }
 
-    fn release(&mut self, track: usize, time: Deadline) {
-        if let Some(route) = self.routes[track].take()
+    fn release_voice(&mut self, track: usize, slot: usize, time: Deadline) {
+        if let Some(route) = self.routes[track][slot].take()
             && route.sounding
+            && !sounding(&self.routes[track], &route)
         {
             self.send(route.device, time, [0x80 | route.channel, route.key, 0]);
         }
+    }
+
+    fn release(&mut self, track: usize, time: Deadline) {
+        for slot in 0..self.routes[track].len() {
+            self.release_voice(track, slot, time);
+        }
+    }
+
+    fn trigger(
+        &mut self,
+        track: usize,
+        slot: usize,
+        mut route: Route,
+        velocity: u8,
+        time: Deadline,
+    ) {
+        // MIDI has no independent note IDs for duplicate keys on a channel.
+        // Share the note until its last subvoice releases it.
+        route.sounding = velocity > 0;
+        if route.sounding && !sounding(&self.routes[track], &route) {
+            self.send(
+                route.device,
+                time,
+                [0x90 | route.channel, route.key, velocity],
+            );
+        }
+        // A zero-volume hit may become audible on a later Qxy tick.
+        self.routes[track][slot] = Some(route);
     }
 
     /// Prepare ports and immediately release notes invalidated by a live edit.
@@ -306,16 +348,18 @@ impl Sink {
     fn refresh(&mut self, song: &Song, time: Deadline) {
         let now = self.clock.now();
         for ch in 0..MAX_TRACKS {
-            if let Some(route) = self.routes[ch]
-                && (ch >= song.tracks.len()
-                    || !song.audible(ch)
-                    || !song.instruments.get(route.instrument).is_some_and(|i| {
-                        i.kind == Kind::Midi
-                            && i.device == route.device.name()
-                            && i.channel == route.channel
-                    }))
-            {
-                self.release(ch, time);
+            for slot in 0..self.routes[ch].len() {
+                if let Some(route) = self.routes[ch][slot]
+                    && (ch >= song.tracks.len()
+                        || !song.audible(ch)
+                        || !song.instruments.get(route.instrument).is_some_and(|i| {
+                            i.kind == Kind::Midi
+                                && i.device == route.device.name()
+                                && i.channel == route.channel
+                        }))
+                {
+                    self.release_voice(ch, slot, time);
+                }
             }
         }
         let mut next = [None; MAX_TRACKS];
@@ -375,28 +419,30 @@ impl Sink {
                 self.release(ch, time);
                 continue;
             }
+            let [a, b, c] = cell.extra_notes;
+            let keys = [cell.note, a, b, c];
             let old = self.routes[ch];
+            if tick.tick == 0 {
+                if cell.note.is_some() {
+                    self.release(ch, time);
+                } else {
+                    for (slot, key) in keys.iter().enumerate().skip(1) {
+                        if key.is_some() {
+                            self.release_voice(ch, slot, time);
+                        }
+                    }
+                }
+            }
             if let Some(level) = tick.retriggers[ch] {
-                if let Some(route) = old {
-                    let velocity = (level as f32 * (127. / 256.) * track.volume).round() as u8;
-                    if route.sounding {
-                        self.send(route.device, time, [0x80 | route.channel, route.key, 0]);
-                    }
-                    if let Some(active) = &mut self.routes[ch] {
-                        active.sounding = velocity > 0;
-                    }
-                    if velocity > 0 {
-                        self.send(
-                            route.device,
-                            time,
-                            [0x90 | route.channel, route.key, velocity],
-                        );
+                let velocity = (level as f32 * (127. / 256.) * track.volume).round() as u8;
+                let held = self.routes[ch];
+                self.release(ch, time);
+                for (slot, route) in held.into_iter().enumerate() {
+                    if let Some(route) = route {
+                        self.trigger(ch, slot, route, velocity, time);
                     }
                 }
                 continue;
-            }
-            if cell.note.is_some() {
-                self.release(ch, time);
             }
             let Some(i) = song.instruments.get(cell.instrument) else {
                 continue;
@@ -408,29 +454,33 @@ impl Sink {
                 continue;
             };
             let channel = i.channel.min(15);
-            if let Some(key) = cell.note.filter(|&k| k < 128) {
+            if cell.note != Some(engine::OFF) && keys.iter().flatten().any(|&k| k < 128) {
                 if i.program < 128
-                    && !old.is_some_and(|r| {
+                    && !old.iter().flatten().any(|r| {
                         r.channel == channel && r.device == device && r.program == i.program
                     })
                 {
                     self.send(device, time, [0xc0 | channel, i.program, 0]);
                 }
-                let volume = (cell.volume as f32 * song.tracks[ch].volume)
-                    .round()
-                    .clamp(0., 127.) as u8;
-                if volume > 0 {
-                    self.send(device, time, [0x90 | channel, key, volume]);
+                let volume = (cell.volume as f32 * track.volume).round().clamp(0., 127.) as u8;
+                for (slot, key) in keys.into_iter().enumerate() {
+                    if let Some(key) = key.filter(|&k| k < 128) {
+                        self.trigger(
+                            ch,
+                            slot,
+                            Route {
+                                device,
+                                channel,
+                                program: i.program,
+                                instrument: cell.instrument,
+                                key,
+                                sounding: false,
+                            },
+                            volume,
+                            time,
+                        );
+                    }
                 }
-                // A zero-volume hit may become audible on a later Qxy tick.
-                self.routes[ch] = Some(Route {
-                    device,
-                    channel,
-                    program: i.program,
-                    instrument: cell.instrument,
-                    key,
-                    sounding: volume > 0,
-                });
             }
             if cell.fx >= 128 {
                 self.send(
@@ -625,6 +675,101 @@ mod tests {
             assert_eq!(events[tick][1], [0x92, key, 100]);
             assert_eq!(events[tick][2], [0xb4, 74, tick as u8]);
         }
+    }
+
+    #[test]
+    fn chord_retrigger_shares_deadline_then_releases_before_replacement() {
+        let mut s = song();
+        s.bpm = 125.;
+        s.ticks = 3;
+        s.midi_clock = false;
+        let rows = &mut s.patterns[0].rows;
+        rows[0][0].extra_notes = [Some(64), Some(67), Some(71)];
+        rows[0][0].fx = engine::RETRIG;
+        rows[0][0].value = 0x72;
+        rows[1][0].note = Some(62);
+        rows[1][0].extra_notes[2] = Some(69);
+        rows[2][0].note = Some(engine::OFF);
+        rows[2][0].extra_notes[0] = Some(65); // main OFF overrides extras
+        let events = sequence(&s, 7);
+        let on = |key, velocity| vec![0x92, key, velocity];
+        let off = |key| vec![0x82, key, 0];
+        assert_eq!(
+            events[0],
+            [
+                vec![0xc2, 36],
+                on(60, 100),
+                on(64, 100),
+                on(67, 100),
+                on(71, 100)
+            ]
+        );
+        assert!(events[1].is_empty());
+        assert_eq!(
+            events[2],
+            [
+                off(60),
+                off(64),
+                off(67),
+                off(71),
+                on(60, 50),
+                on(64, 50),
+                on(67, 50),
+                on(71, 50)
+            ]
+        );
+        assert_eq!(
+            events[3],
+            [off(60), off(64), off(67), off(71), on(62, 100), on(69, 100)]
+        );
+        assert_eq!(events[6], [off(62), off(69)]);
+    }
+
+    #[test]
+    fn extras_play_independently_and_retain_their_channels_until_off() {
+        let mut s = song();
+        s.bpm = 125.;
+        s.ticks = 1;
+        s.midi_clock = false;
+        s.instruments[1].channel = 5;
+        let rows = &mut s.patterns[0].rows;
+        rows[0][0].note = None;
+        rows[0][0].extra_notes = [Some(60), None, Some(64)];
+        rows[1][0].instrument = 1;
+        rows[1][0].extra_notes = [Some(engine::OFF), Some(67), None];
+        rows[3][0].extra_notes = [None, None, Some(71)];
+        rows[4][0].note = Some(engine::OFF);
+        let events = sequence(&s, 5);
+        assert_eq!(
+            events[0],
+            [vec![0xc2, 36], vec![0x92, 60, 100], vec![0x92, 64, 100]]
+        );
+        assert_eq!(
+            events[1],
+            [vec![0x82, 60, 0], vec![0xc5, 36], vec![0x95, 67, 100]]
+        );
+        assert!(events[2].is_empty());
+        assert_eq!(events[3], [vec![0x82, 64, 0], vec![0x92, 71, 100]]);
+        assert_eq!(events[4], [vec![0x85, 67, 0], vec![0x82, 71, 0]]);
+    }
+
+    #[test]
+    fn unison_voices_share_a_note_and_mute_releases_the_entire_chord() {
+        let (mut sink, mut rx) = Sink::channel();
+        let mut s = song();
+        s.midi_clock = false;
+        s.patterns[0].rows[0][0].extra_notes = [Some(60), Some(67), None];
+        s.patterns[0].rows[1][0].extra_notes[0] = Some(engine::OFF);
+        sink.tick(0, &s, row(0));
+        assert_eq!(
+            drain(&mut rx),
+            [vec![0xc2, 36], vec![0x92, 60, 100], vec![0x92, 67, 100]]
+        );
+        sink.tick(0, &s, row(1));
+        assert!(drain(&mut rx).is_empty());
+        s.tracks[0].mute = true;
+        sink.update(&s);
+        assert_eq!(drain(&mut rx), [vec![0x82, 60, 0], vec![0x82, 67, 0]]);
     }
 
     #[test]

@@ -231,3 +231,30 @@ fn master_dynamics_roundtrip_and_legacy_defaults() {
         MasterFx::default()
     );
 }
+
+#[test]
+fn chord_columns_roundtrip_and_retrigger_without_a_root() {
+    let mut song = Song::blank();
+    let p = &mut song.patterns[0];
+    p.note_columns[0] = 4;
+    p.rows[0][0].extra_notes = [Some(64), None, Some(72)];
+    p.rows[0][0].fx = RETRIG;
+    p.rows[0][0].value = 2;
+    p.rows[1][0].extra_notes = [Some(OFF), None, Some(OFF)];
+    p.rows[1][0].fx = RETRIG;
+    let restored = Song::from_json(&serde_json::to_string(&song).unwrap()).unwrap();
+    assert_eq!(restored.patterns[0].note_columns[0], 4);
+    assert_eq!(restored.patterns[0].rows, song.patterns[0].rows);
+    let ticks = collect_ticks(&restored, None, 12);
+    assert!(ticks[2].retriggers[0].is_some());
+    assert!(ticks[6..].iter().all(|t| t.retriggers[0].is_none()));
+    song.patterns[0].rows[0][0].extra_notes[0] = Some(129);
+    assert!(song.validate().is_err());
+    let mut legacy = serde_json::to_value(Song::blank()).unwrap();
+    legacy["patterns"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("note_columns");
+    let restored = Song::from_json(&legacy.to_string()).unwrap();
+    assert_eq!(restored.patterns[0].note_columns, [1; MAX_TRACKS]);
+}

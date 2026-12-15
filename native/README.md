@@ -46,7 +46,7 @@ The script generates the icon from the repository favicon and uses a local ad-ho
 | Home, End, Page Up, Page Down | Navigate rows |
 | F1 | Show keyboard and effect reference |
 
-Track, instrument, row and pattern IDs are hexadecimal and start at 00. Type two hex digits in IN, VL, FX and VV for instrument, velocity (00–7F), command and parameter. Set STEP to zero to stay on the same row. Notes replace the previous voice on a lane. Use separate tracks for chords.
+Track, instrument, row and pattern IDs are hexadecimal and start at 00. Type two hex digits in IN, VL, FX and VV for instrument, velocity (00–7F), command and parameter. Set STEP to zero to stay on the same row. Click **+** on a track header to add up to three more note columns. Set STEP to 0 and use the arrow keys to enter a chord across one row. All four notes share the row’s instrument, volume and effect. A new primary note replaces the previous chord. A semicolon in the first note column releases the entire chord, while a semicolon in an extra column releases only that voice. Use **−** to remove an empty final column. **Show IN** reveals instrument numbers everywhere. Tracks using more than one instrument in a pattern show IN automatically.
 
 | FX | VV |
 | --- | --- |
@@ -72,6 +72,14 @@ For a finite loop, type **LB0** at its first row and **LB3** at its last row. On
 
 Open **F3 → Master FX**. Both sends return before the master fader. Enable the stereo-linked three-band compressor and drag the two crossover frequencies to choose the bands. Adjust each threshold while watching its gain reduction. All bands share ratio, attack and release. The maximizer adds drive and limits stereo sample peaks to the ceiling. It does not measure intersample peaks. Reset restores compressor bypass, zero drive and a −0.3 dB ceiling. Project files and autosave include these settings. WAV export uses the same processing as playback.
 
+### Visuals and Commons video loops
+
+Press **F7** or start with `cargo run --release -p chasm-desktop -- --visuals`. Horizon draws a moving landscape, Orbit wraps the waveform into rings and Scope plots the live signal. These work offline. Toggle **Browse clips** to give the visuals the full panel.
+
+Search [Wikimedia Commons](https://commons.wikimedia.org/) for a subject like waves, clouds or neon. Each page shows CC0, CC BY and CC BY-SA matches sorted by duration. Click a title to load a muted preview of the first six seconds or less. Preview decoding requires FFmpeg (`brew install ffmpeg` on macOS) and accepts downloads up to 64 MiB. Search and decoding run in the background.
+
+Drag In and Out to trim the loop, then choose Free or sync the loop to 2, 4, 8 or 16 beats during playback. Use Blend to adjust its visibility under the graphics or choose Video only. Copy credit includes the source and license links. Check the original file page for reuse terms. The preview is temporary and stays separate from saved songs and WAV export.
+
 ### Percussion tuning
 
 Kick, snare, hat and clap use C-2 as their reference. Play notes across the keyboard or transpose with Pitch (±48 semitones). Kick and snare bodies follow equal temperament. The hat, snare wires and clap shift their noise bands, with the highest frequencies compressed as they approach the sample rate limit. Tuning leaves the decay time and clap spacing intact.
@@ -92,7 +100,7 @@ The browser accepts WAV, FLAC, MP3 and Ogg Vorbis. Samples decode to mono. [Open
 
 **Save** writes version 1 JSON with relative paths and copies referenced audio to a sibling `samples/` directory. Move the JSON and that directory together. Source, title, creator, format, license and link travel with the sample. Limits include 64 MiB per file, 16 million decoded mono frames per sample and 512 MiB of unique decoded project audio.
 
-**Open** also reads the browser project's compact JSON songs in [idm-songs](../idm-songs). It imports rows, notes, velocity, tempo, order repeats and numeric controller commands. Web-specific synths and drums map approximately to native presets. Save imported work to a new file to keep the original web version. The native editor supports 16 monophonic tracks, 256 patterns, 256 rows per pattern and 4,096 order positions. IT modules, plugin hosting and free-form graph editing are outside this release.
+**Open** also reads the browser project's compact JSON songs in [idm-songs](../idm-songs). It imports rows, notes, velocity, tempo, order repeats and numeric controller commands. Web-specific synths and drums map approximately to native presets. Save imported work to a new file to keep the original web version. The native editor supports 16 tracks with up to four voices each, 256 patterns, 256 rows per pattern and 4,096 order positions. IT modules, plugin hosting and free-form graph editing are outside this release.
 
 ## Engine and verification
 

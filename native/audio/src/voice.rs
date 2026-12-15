@@ -3,7 +3,7 @@ use fundsp::hacker32::{An, LowpassMode, Svf, U1, WaveSynth, lowpass, saw, square
 use fundsp::hacker32::{BandpassMode, bandpass};
 use std::f32::consts::TAU;
 
-// One monophonic lane per tracker column. FunDSP prepares its band-limited
+// One independently gated voice per note slot. FunDSP prepares its band-limited
 // wavetables here, before the device stream starts.
 pub(crate) struct Voice {
     pub instrument: Option<usize>,

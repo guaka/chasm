@@ -42,9 +42,98 @@ const HEX: [Key; 16] = {
         Num0, Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9, A, B, C, D, E, F,
     ]
 };
-const COL: f32 = 157.;
 const ROW: f32 = 21.;
-const POS: [f32; 6] = [0., 36., 65., 94., 123., 157.];
+// Session field ids 0..=4 must stay stable even as visible columns change.
+const FIELD_ORDER: [usize; 8] = [0, 5, 6, 7, 1, 2, 3, 4];
+const HEADINGS: [&str; 8] = ["NTE", "IN", "VL", "FX", "VV", "N2", "N3", "N4"];
+const WIDTHS: [f32; 8] = [36., 29., 29., 29., 34., 36., 36., 36.];
+
+fn note_field(field: usize) -> bool {
+    matches!(field, 0 | 5..=7)
+}
+fn note_at(cell: &Cell, field: usize) -> Option<u8> {
+    if field == 0 {
+        cell.note
+    } else {
+        cell.extra_notes[field - 5]
+    }
+}
+fn set_note(cell: &mut Cell, field: usize, note: Option<u8>) {
+    if field == 0 {
+        cell.note = note;
+    } else {
+        cell.extra_notes[field - 5] = note;
+    }
+}
+fn note_count(cell: &Cell) -> u8 {
+    cell.extra_notes
+        .iter()
+        .rposition(Option::is_some)
+        .map_or(1, |i| i as u8 + 2)
+}
+fn has_pitch(cell: &Cell) -> bool {
+    std::iter::once(cell.note)
+        .chain(cell.extra_notes)
+        .flatten()
+        .any(|n| n != OFF)
+}
+
+struct Lane {
+    left: f32,
+    width: f32,
+    columns: u8,
+    required: u8,
+    instrument: Option<usize>,
+    fields: Vec<(usize, f32)>,
+}
+impl Lane {
+    fn new(pattern: &Pattern, ch: usize, show_instruments: bool, left: f32) -> Self {
+        let mut instrument = None;
+        let mut mixed = false;
+        let mut required = 1;
+        for row in pattern.rows.iter().take(pattern.track_length(ch)) {
+            let cell = &row[ch];
+            required = required.max(note_count(cell));
+            if has_pitch(cell) {
+                mixed |= instrument.is_some_and(|id| id != cell.instrument);
+                instrument = Some(cell.instrument);
+            }
+        }
+        let columns = pattern.note_columns[ch].max(required);
+        let mut width = 0.;
+        let mut fields = Vec::with_capacity(8);
+        for id in FIELD_ORDER {
+            if (id == 1 && !show_instruments && !mixed) || (id >= 5 && id >= 4 + columns as usize) {
+                continue;
+            }
+            fields.push((id, width));
+            width += WIDTHS[id];
+        }
+        Self {
+            left,
+            width,
+            columns,
+            required,
+            instrument: instrument.filter(|_| !mixed),
+            fields,
+        }
+    }
+    fn hit(&self, x: f32) -> Option<usize> {
+        let local = x - self.left;
+        self.fields
+            .iter()
+            .find(|&&(id, offset)| local >= offset && local < offset + WIDTHS[id])
+            .map(|v| v.0)
+    }
+    fn instrument_for(&self, cell: &Cell, ch: usize) -> usize {
+        if has_pitch(cell) || cell.instrument != ch {
+            cell.instrument
+        } else {
+            self.instrument.unwrap_or(ch)
+        }
+    }
+}
+
 #[derive(Default)]
 struct TransposeGesture {
     last: f64,
@@ -64,6 +153,33 @@ pub struct Cursor {
     pub held: Option<(Key, f64)>,
 }
 impl Cursor {
+    pub(super) fn reconcile(&mut self, pattern: &Pattern, show: bool) {
+        let lane = Lane::new(pattern, self.ch, show, 0.);
+        self.check_field(&lane);
+    }
+    fn check_field(&mut self, lane: &Lane) {
+        if !lane.fields.iter().any(|v| v.0 == self.field) {
+            self.field = 0;
+            self.held = None;
+            self.digit = None;
+        }
+    }
+    fn horizontal(&mut self, pattern: &Pattern, show: bool, right: bool) {
+        let lane = Lane::new(pattern, self.ch, show, 0.);
+        self.check_field(&lane);
+        let i = lane.fields.iter().position(|v| v.0 == self.field).unwrap();
+        let tracks = pattern.rows[0].len();
+        if right && i + 1 == lane.fields.len() {
+            self.ch = (self.ch + 1) % tracks;
+            self.field = 0;
+        } else if !right && i == 0 {
+            self.ch = (self.ch + tracks - 1) % tracks;
+            self.field = 4;
+        } else {
+            self.field = lane.fields[if right { i + 1 } else { i - 1 }].0;
+        }
+    }
+
     fn bounds(&self) -> (usize, usize, usize, usize) {
         let (r, t) = self.anchor.unwrap_or((self.row, self.ch));
         (
@@ -146,6 +262,7 @@ impl App {
                         Key::F3 => self.view = View::Mixer,
                         Key::F4 => self.view = View::Samples,
                         Key::F6 => self.view = View::Order,
+                        Key::F7 => self.view = View::Visuals,
                         Key::F5 => self.play(),
                         Key::F8 => self.player.stop(),
                         Key::Space if !repeat => {
@@ -158,7 +275,8 @@ impl App {
                         _ if self.view == View::Pattern => {
                             // macOS may consume native letter repeats for accent menus.
                             // Use the physical hold duration and ignore OS repeat events.
-                            if self.cursor.field == 0 && (KEYS.contains(&key) || key == Key::Period)
+                            if note_field(self.cursor.field)
+                                && (KEYS.contains(&key) || key == Key::Period)
                             {
                                 if !repeat {
                                     self.edit(key, m.shift, false);
@@ -240,11 +358,14 @@ impl App {
         let mut notes = Vec::new();
         for r in a..=b {
             for ch in c..=d {
-                if r < pattern.track_length(ch)
-                    && let Some(n @ 0..=127) = pattern.rows[r][ch].note
-                {
-                    notes.push((r, ch, n));
-                    amount = amount.clamp(-i16::from(n), 127 - i16::from(n));
+                if r >= pattern.track_length(ch) {
+                    continue;
+                }
+                for field in [0, 5, 6, 7] {
+                    if let Some(n @ 0..=127) = note_at(&pattern.rows[r][ch], field) {
+                        notes.push((r, ch, field, n));
+                        amount = amount.clamp(-i16::from(n), 127 - i16::from(n));
+                    }
                 }
             }
         }
@@ -254,8 +375,12 @@ impl App {
         if self.cursor.transpose.revision.is_none() {
             self.remember();
         }
-        for (r, ch, n) in notes {
-            self.song.patterns[self.pattern].rows[r][ch].note = Some((i16::from(n) + amount) as u8);
+        for (r, ch, field, n) in notes {
+            set_note(
+                &mut self.song.patterns[self.pattern].rows[r][ch],
+                field,
+                Some((i16::from(n) + amount) as u8),
+            );
         }
         self.cursor.held = None;
         self.change();
@@ -275,14 +400,13 @@ impl App {
             return;
         }
         self.remember();
-        for (row, data) in self.song.patterns[self.pattern]
-            .rows
-            .iter_mut()
-            .skip(self.cursor.row)
-            .zip(&self.clip)
-        {
-            for (dest, src) in row.iter_mut().skip(self.cursor.ch).zip(data) {
-                *dest = *src;
+        let pattern = &mut self.song.patterns[self.pattern];
+        for (r, data) in (self.cursor.row..pattern.rows.len()).zip(&self.clip) {
+            for (ch, src) in (self.cursor.ch..self.song.tracks.len()).zip(data) {
+                if r < pattern.track_length(ch) {
+                    pattern.rows[r][ch] = *src;
+                    pattern.note_columns[ch] = pattern.note_columns[ch].max(note_count(src));
+                }
             }
         }
         self.change();
@@ -322,18 +446,12 @@ impl App {
                         c.ch = (c.ch + if shift { tracks - 1 } else { 1 }) % tracks;
                         c.field = 0;
                     }
-                    _ => {
-                        let pos = (c.ch * 5
-                            + c.field
-                            + if key == ArrowRight { 1 } else { 5 * tracks - 1 })
-                            % (5 * tracks);
-                        c.field = pos % 5;
-                        c.ch = pos / 5;
-                    }
+                    _ => c.horizontal(pattern, self.show_instruments, key == ArrowRight),
                 }
                 if c.ch != old {
                     c.row = c.row.min(pattern.track_length(c.ch) - 1);
-                    self.instrument = c.ch;
+                    self.instrument = Lane::new(pattern, c.ch, self.show_instruments, 0.)
+                        .instrument_for(&pattern.rows[c.row][c.ch], c.ch);
                 }
                 return;
             }
@@ -365,12 +483,12 @@ impl App {
         if command {
             cell.fx = if key == Q { RETRIG } else { LOCAL_LOOP };
             cell.value = 0;
-        } else if field >= 3 && key == Period {
+        } else if matches!(field, 3 | 4) && key == Period {
             cell.fx = 0;
             cell.value = 0;
-        } else if field == 0 && key == Period {
-            cell.note = None;
-        } else if field == 0 {
+        } else if note_field(field) && key == Period {
+            set_note(&mut cell, field, None);
+        } else if note_field(field) {
             let n = if key == Semicolon {
                 OFF
             } else if let Some(k) = KEYS.iter().position(|k| *k == key) {
@@ -382,10 +500,18 @@ impl App {
             } else {
                 return;
             };
-            cell.note = Some(n);
-            cell.instrument = self.instrument;
+            // The whole chord shares its instrument and velocity.
+            if n != OFF && (field == 0 || !has_pitch(&cell)) {
+                cell.instrument = self.instrument;
+            }
+            if field == 0 && n == OFF {
+                cell.extra_notes = [None; 3];
+            } else if field != 0 && n != OFF && cell.note == Some(OFF) {
+                cell.note = None;
+            }
+            set_note(&mut cell, field, Some(n));
             if n != OFF {
-                self.player.preview_note(self.instrument, n);
+                self.player.preview_note(cell.instrument, n);
             }
         } else if let Some(d) = HEX.iter().position(|k| *k == key) {
             let Some(high) = c.digit.take() else {
@@ -465,6 +591,7 @@ impl App {
             label(ui, "STEP");
             ui.add(DragValue::new(&mut self.step).range(0..=16));
             ui.checkbox(&mut self.follow, "Follow");
+            ui.checkbox(&mut self.show_instruments, "Show IN").on_hover_text("Always show instrument numbers. Tracks using multiple instruments always show IN.");
             if ui.small_button("Copy").clicked() {
                 self.copy();
             }
@@ -479,7 +606,16 @@ impl App {
         let pattern = &self.song.patterns[self.pattern];
         let rows = &pattern.rows;
         let playheads: [usize; MAX_TRACKS] = std::array::from_fn(|ch| self.player.track_row(ch));
-        let width = 42. + COL * self.song.tracks.len() as f32;
+        let mut width = 42.;
+        let lanes: Vec<_> = (0..self.song.tracks.len())
+            .map(|ch| {
+                let lane = Lane::new(pattern, ch, self.show_instruments, width - 42.);
+                width += lane.width;
+                lane
+            })
+            .collect();
+        self.cursor.check_field(&lanes[self.cursor.ch]);
+        let mut resize_notes = None;
         let mut changed = false;
         ScrollArea::both()
             .auto_shrink([false, false])
@@ -494,10 +630,10 @@ impl App {
                 let first = (viewport.min.y / ROW) as usize;
                 let last = ((viewport.max.y / ROW).ceil() as usize).min(rows.len());
                 let (a, b, c, d) = self.cursor.bounds();
-                let focus = |row, ch| {
+                let focus = |row, ch: usize| {
                     Rect::from_min_size(
-                        origin + vec2(ch as f32 * COL, row as f32 * ROW),
-                        vec2(COL, ROW),
+                        origin + vec2(lanes[ch].left, row as f32 * ROW),
+                        vec2(lanes[ch].width, ROW),
                     )
                 };
                 if self.cursor.scroll {
@@ -517,37 +653,31 @@ impl App {
                 }
                 if (response.clicked() || response.dragged())
                     && let Some(point) = response.interact_pointer_pos()
+                    && point.y >= head + 47.
+                    && let Some((ch, field)) = lanes.iter().enumerate().find_map(|(ch, lane)| {
+                        lane.hit(point.x - origin.x).map(|field| (ch, field))
+                    })
                 {
-                    let ch = ((point.x - origin.x) / COL) as usize;
-                    if point.x >= origin.x && ch < self.song.tracks.len() && point.y >= head + 47. {
-                        let row = (((point.y - origin.y) / ROW) as usize).min(rows.len() - 1);
-                        let field = POS
+                    let row = (((point.y - origin.y) / ROW) as usize).min(rows.len() - 1);
+                    if response.drag_started()
+                        && let Some(start) = ui.input(|i| i.pointer.press_origin())
+                        && start.x >= origin.x
+                        && start.y >= head + 47.
+                        && let Some(start_ch) = lanes
                             .iter()
-                            .skip(1)
-                            .position(|x| (point.x - origin.x) % COL < *x)
-                            .unwrap_or(4);
-                        if response.drag_started()
-                            && let Some(start) = ui.input(|i| i.pointer.press_origin())
-                            && start.x >= origin.x
-                            && start.y >= head + 47.
-                        {
-                            let start_ch = ((start.x - origin.x) / COL) as usize;
-                            if start_ch < self.song.tracks.len() {
-                                let start_row = ((start.y - origin.y) / ROW) as usize;
-                                self.cursor.anchor = Some((
-                                    start_row.min(pattern.track_length(start_ch) - 1),
-                                    start_ch,
-                                ));
-                            }
-                        }
-                        self.cursor
-                            .select(response.dragged() || ui.input(|i| i.modifiers.shift));
-                        self.cursor.scroll = false;
-                        self.cursor.row = row.min(pattern.track_length(ch) - 1);
-                        self.cursor.ch = ch;
-                        self.cursor.field = field;
-                        self.instrument = rows[self.cursor.row][ch].instrument;
+                            .position(|lane| lane.hit(start.x - origin.x).is_some())
+                    {
+                        let start_row = ((start.y - origin.y) / ROW) as usize;
+                        self.cursor.anchor =
+                            Some((start_row.min(pattern.track_length(start_ch) - 1), start_ch));
                     }
+                    self.cursor
+                        .select(response.dragged() || ui.input(|i| i.modifiers.shift));
+                    self.cursor.scroll = false;
+                    self.cursor.row = row.min(pattern.track_length(ch) - 1);
+                    self.cursor.ch = ch;
+                    self.cursor.field = field;
+                    self.instrument = lanes[ch].instrument_for(&rows[self.cursor.row][ch], ch);
                 }
                 for (r, row) in rows.iter().enumerate().take(last).skip(first) {
                     let y = origin.y + r as f32 * ROW;
@@ -593,35 +723,21 @@ impl App {
                             paint.rect_filled(f, 0., Color32::from_rgb(50, 72, 48));
                             paint.vline(f.left() + 1., f.y_range(), Stroke::new(2.0_f32, LIME));
                         }
-                        let empty = cell.note.is_none() && cell.fx == 0;
-                        let values = [
-                            note_name(cell.note),
-                            format!("{:02X}", cell.instrument),
-                            format!("{:02X}", cell.volume),
-                            match cell.fx {
-                                RETRIG => " Q".into(),
-                                LOCAL_LOOP => " L".into(),
-                                _ => format!("{:02X}", cell.fx),
-                            },
-                            format!("{:02X}", cell.value),
-                        ];
-                        for k in 0..5 {
+                        let empty = cell.note.is_none() && note_count(cell) == 1 && cell.fx == 0;
+                        for &(k, offset) in &lanes[ch].fields {
                             let selected = r == self.cursor.row
                                 && ch == self.cursor.ch
                                 && k == self.cursor.field;
-                            let x = f.left() + POS[k];
+                            let x = f.left() + offset;
                             if selected {
                                 paint.rect_filled(
-                                    Rect::from_min_size(
-                                        pos2(x, y),
-                                        vec2(POS[k + 1] - POS[k] - 2., ROW),
-                                    ),
+                                    Rect::from_min_size(pos2(x, y), vec2(WIDTHS[k] - 2., ROW)),
                                     2.,
                                     LIME,
                                 );
                             }
                             let blank = match k {
-                                0 => cell.note.is_none(),
+                                0 | 5..=7 => note_at(cell, k).is_none(),
                                 1 => empty && cell.instrument == ch,
                                 2 => empty && cell.volume == 100,
                                 _ => cell.fx == 0 && cell.value == 0,
@@ -631,14 +747,34 @@ impl App {
                             } else if self.song.tracks[ch].mute || blank {
                                 Color32::from_rgb(74, 85, 101)
                             } else {
-                                [LIME, AQUA, Color32::LIGHT_GRAY, PEACH, PEACH][k]
+                                [
+                                    LIME,
+                                    AQUA,
+                                    Color32::LIGHT_GRAY,
+                                    PEACH,
+                                    PEACH,
+                                    LIME,
+                                    LIME,
+                                    LIME,
+                                ][k]
                             };
                             let text = if selected && let Some(digit) = self.cursor.digit {
                                 format!("{digit:X}_")
-                            } else if blank && k > 0 && !selected {
+                            } else if note_field(k) {
+                                note_name(note_at(cell, k))
+                            } else if blank && !selected {
                                 "..".into()
                             } else {
-                                values[k].clone()
+                                match k {
+                                    1 => format!("{:02X}", cell.instrument),
+                                    2 => format!("{:02X}", cell.volume),
+                                    3 => match cell.fx {
+                                        RETRIG => " Q".into(),
+                                        LOCAL_LOOP => " L".into(),
+                                        _ => format!("{:02X}", cell.fx),
+                                    },
+                                    _ => format!("{:02X}", cell.value),
+                                }
                             };
                             paint.text(
                                 pos2(x + 4., y + 10.),
@@ -656,44 +792,89 @@ impl App {
                     PANEL,
                 );
                 for (ch, t) in self.song.tracks.iter_mut().enumerate() {
-                    let x = origin.x + ch as f32 * COL;
+                    let lane = &lanes[ch];
+                    let x = origin.x + lane.left;
                     paint.vline(
                         x - 1.,
                         head..=rect.bottom(),
                         Stroke::new(1.0_f32, Color32::from_gray(49)),
                     );
-                    paint.text(
+                    let name_width = lane.width
+                        - 50.
+                        - if lane.columns == 1 || lane.columns == 4 {
+                            22.
+                        } else {
+                            44.
+                        };
+                    let name_paint = paint
+                        .with_clip_rect(Rect::from_min_size(pos2(x, head), vec2(name_width, 24.)));
+                    let prefix = if pattern.track_lengths[ch] == 0 {
+                        format!("{ch:02X}")
+                    } else {
+                        format!("{ch:02X}×{}", pattern.track_length(ch))
+                    };
+                    name_paint.text(
                         pos2(x + 4., head + 12.),
                         Align2::LEFT_CENTER,
-                        if pattern.track_lengths[ch] == 0 {
-                            format!("{ch:02X} {}", t.name.chars().take(9).collect::<String>())
-                        } else {
-                            format!(
-                                "{ch:02X} {} ×{}",
-                                t.name.chars().take(4).collect::<String>(),
-                                pattern.track_length(ch)
-                            )
-                        },
-                        FontId::monospace(13.),
+                        format!("{prefix} {}", t.name),
+                        FontId::monospace(12.),
                         if ch == self.cursor.ch {
                             LIME
                         } else {
                             Color32::WHITE
                         },
                     );
-                    paint.text(
-                        pos2(x + 4., head + 34.),
-                        Align2::LEFT_CENTER,
-                        "NTE  IN   VL   FX   VV",
-                        FontId::monospace(10.5),
-                        MUTED,
-                    );
+                    for &(field, offset) in &lane.fields {
+                        paint.text(
+                            pos2(x + offset + 4., head + 34.),
+                            Align2::LEFT_CENTER,
+                            HEADINGS[field],
+                            FontId::monospace(10.5),
+                            MUTED,
+                        );
+                    }
+                    let mut button_x = x + name_width;
+                    for (text, show, enabled, next) in [
+                        (
+                            "−",
+                            lane.columns > 1,
+                            lane.columns > lane.required,
+                            lane.columns - 1,
+                        ),
+                        ("+", lane.columns < 4, true, lane.columns + 1),
+                    ] {
+                        if !show {
+                            continue;
+                        }
+                        let r = Rect::from_min_size(pos2(button_x, head + 3.), vec2(20., 20.));
+                        button_x += 22.;
+                        paint.rect_filled(r, 2., Color32::from_rgb(44, 51, 63));
+                        paint.text(
+                            r.center(),
+                            Align2::CENTER_CENTER,
+                            text,
+                            FontId::monospace(14.),
+                            if enabled { AQUA } else { MUTED },
+                        );
+                        if response.clicked()
+                            && response
+                                .interact_pointer_pos()
+                                .is_some_and(|p| r.contains(p))
+                        {
+                            if enabled {
+                                resize_notes = Some((ch, next));
+                            } else {
+                                self.status =
+                                    "Clear the last note column before removing it".into();
+                            }
+                        }
+                    }
                     for (i, (name, on)) in [("M", &mut t.mute), ("S", &mut t.solo)]
                         .into_iter()
                         .enumerate()
                     {
                         let r = Rect::from_min_size(
-                            pos2(x + 108. + 22. * i as f32, head + 3.),
+                            pos2(x + lane.width - 50. + 22. * i as f32, head + 3.),
                             vec2(20., 20.),
                         );
                         paint.rect_filled(
@@ -723,6 +904,13 @@ impl App {
                     }
                 }
             });
+        if let Some((ch, next)) = resize_notes {
+            self.remember();
+            self.song.patterns[self.pattern].note_columns[ch] = next;
+            self.cursor
+                .reconcile(&self.song.patterns[self.pattern], self.show_instruments);
+            changed = true;
+        }
         if changed {
             self.change();
         }
@@ -781,6 +969,7 @@ mod tests {
         }
         let original = Cell {
             note: Some(51),
+            extra_notes: [None; 3],
             instrument: 6,
             volume: 82,
             fx: 4,
@@ -839,7 +1028,7 @@ mod tests {
         let rows = &mut app.song.patterns[0].rows;
         rows[0][0].note = Some(60);
         rows[0][0].fx = RETRIG;
-        rows[0][1].note = Some(125);
+        rows[0][1].extra_notes = [Some(71), Some(OFF), Some(125)];
         rows[0][2].note = Some(40);
         rows[1][0].note = Some(OFF);
         let original = rows.clone();
@@ -870,7 +1059,7 @@ mod tests {
         assert!(send(&mut app, 0.2, Line, 3., true));
         let mut expected = original.clone();
         expected[0][0].note = Some(62);
-        expected[0][1].note = Some(127);
+        expected[0][1].extra_notes = [Some(73), Some(OFF), Some(127)];
         assert_eq!(app.song.patterns[0].rows, expected);
         assert_eq!(app.cursor.bounds(), (0, 1, 0, 1));
         assert!(send(&mut app, 1., Line, -1., true));
@@ -879,5 +1068,93 @@ mod tests {
         assert_eq!(app.song.patterns[0].rows, expected);
         app.undo();
         assert_eq!(app.song.patterns[0].rows, original);
+    }
+
+    #[test]
+    fn instrument_visibility_follows_note_voices() {
+        let mut pattern = Pattern::new(4, 2);
+        pattern.rows[0][0].note = Some(49);
+        pattern.rows[0][0].instrument = 7;
+        pattern.rows[1][0].note = Some(OFF);
+        let lane = Lane::new(&pattern, 0, false, 12.);
+        assert_eq!(lane.hit(48.), Some(2));
+        assert_eq!(lane.instrument_for(&pattern.rows[2][0], 0), 7);
+        assert_eq!(Lane::new(&pattern, 0, true, 12.).hit(48.), Some(1));
+        pattern.rows[2][0].extra_notes[2] = Some(67);
+        let mixed = Lane::new(&pattern, 0, false, 12.);
+        assert_eq!(mixed.columns, 4);
+        assert_eq!(mixed.required, 4);
+        assert_eq!(mixed.hit(12. + 36. * 4.), Some(1));
+        assert_eq!(mixed.hit(12. + mixed.width), None);
+    }
+
+    #[test]
+    fn arrows_and_restore_skip_hidden_fields() {
+        let mut pattern = Pattern::new(4, 2);
+        pattern.note_columns[0] = 4;
+        let mut cursor = Cursor::default();
+        for field in [5, 6, 7, 2, 3, 4] {
+            cursor.horizontal(&pattern, false, true);
+            assert_eq!(cursor.field, field);
+        }
+        cursor.horizontal(&pattern, false, true);
+        assert_eq!((cursor.ch, cursor.field), (1, 0));
+        cursor.horizontal(&pattern, false, false);
+        assert_eq!((cursor.ch, cursor.field), (0, 4));
+        cursor.field = 7;
+        cursor.reconcile(&pattern, false);
+        assert_eq!(cursor.field, 7);
+        pattern.note_columns[0] = 2;
+        cursor.reconcile(&pattern, false);
+        assert_eq!(cursor.field, 0);
+        cursor.field = 1;
+        cursor.digit = Some(7);
+        cursor.reconcile(&pattern, false);
+        assert_eq!((cursor.field, cursor.digit), (0, None));
+    }
+
+    #[test]
+    #[ignore = "Opens the default audio device with a disconnected MIDI instrument"]
+    fn edit_four_notes_copy_clear_and_stop() {
+        let mut app = App::new(&Context::default());
+        app.replace(Song::blank(), None);
+        app.song.patterns[0].note_columns[0] = 4;
+        app.step = 0;
+        app.instrument = 7;
+        for key in [
+            Key::Z,
+            Key::ArrowRight,
+            Key::C,
+            Key::ArrowRight,
+            Key::B,
+            Key::ArrowRight,
+            Key::M,
+        ] {
+            app.edit(key, false, false);
+        }
+        let chord = app.song.patterns[0].rows[0][0];
+        assert_eq!(chord.note, Some(48));
+        assert_eq!(chord.extra_notes, [Some(52), Some(55), Some(59)]);
+        app.copy();
+        app.edit(Key::Tab, false, false);
+        app.paste();
+        assert_eq!(app.song.patterns[0].note_columns[1], 4);
+        assert_eq!(app.song.patterns[0].rows[0][1], chord);
+        app.edit(Key::ArrowRight, false, false);
+        app.edit(Key::Period, false, false);
+        assert_eq!(
+            app.song.patterns[0].rows[0][1].extra_notes,
+            [None, Some(55), Some(59)]
+        );
+        app.edit(Key::Semicolon, false, false);
+        assert_eq!(
+            app.song.patterns[0].rows[0][1].extra_notes,
+            [Some(OFF), Some(55), Some(59)]
+        );
+        app.edit(Key::ArrowLeft, false, false);
+        app.edit(Key::Semicolon, false, false);
+        let stopped = app.song.patterns[0].rows[0][1];
+        assert_eq!(stopped.note, Some(OFF));
+        assert_eq!(stopped.extra_notes, [None; 3]);
     }
 }

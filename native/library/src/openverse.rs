@@ -54,7 +54,7 @@ fn parse(data: &[u8], max_seconds: u32) -> Result<Vec<Item>> {
         .collect())
 }
 
-fn request(url: &str, params: &[(&str, &str)], limit: usize) -> Result<Vec<u8>> {
+pub(super) fn request(url: &str, params: &[(&str, &str)], limit: usize) -> Result<Vec<u8>> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?

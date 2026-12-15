@@ -29,7 +29,7 @@ pub(crate) struct TrackClock {
     countdown: u8,
     volume: u16,
     retrig: bool,
-    held: bool,
+    held: u8,
 }
 impl TrackClock {
     pub fn reset_position(&mut self) {
@@ -73,8 +73,26 @@ impl TrackClock {
             if self.retrig && cell.value != 0 {
                 self.memory = cell.value;
             }
-            if let Some(note) = cell.note {
-                self.held = note != OFF;
+            if cell.note.is_some() {
+                self.held = 0;
+            }
+            let mut onset = false;
+            if cell.note != Some(OFF) {
+                for (i, note) in std::iter::once(cell.note)
+                    .chain(cell.extra_notes)
+                    .enumerate()
+                {
+                    match note {
+                        Some(OFF) => self.held &= !(1 << i),
+                        Some(_) => {
+                            self.held |= 1 << i;
+                            onset = true;
+                        }
+                        None => {}
+                    }
+                }
+            }
+            if onset || cell.note == Some(OFF) {
                 self.volume = (u16::from(cell.volume) * 256 + 63) / 127;
                 if self.retrig {
                     self.countdown = self.memory & 15;
@@ -82,7 +100,7 @@ impl TrackClock {
                 return None;
             }
         }
-        if !self.retrig || !self.held {
+        if !self.retrig || self.held == 0 {
             return None;
         }
         self.countdown = self.countdown.saturating_sub(1);
