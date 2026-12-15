@@ -38,6 +38,9 @@ The script generates the icon from the repository favicon and uses a local ad-ho
 | Arrows, Tab, Shift+Tab | Move by field or track |
 | Shift + arrows, Copy, Paste | Select and copy rectangular blocks within the tracker |
 | Cmd/Ctrl + C, X, V, Z | Copy, cut, paste, undo pattern edits |
+| Hold a note key | Repeat at the selected STEP after 320 ms, then every 75 ms. One undo restores the run. |
+| Period in the note column | Clear only the note and advance by STEP. Hold to clear successive notes. |
+| / or * | Lower or raise the octave (0–8). Minus and plus also work. |
 | Delete or Backspace | Clear selection |
 | Home, End, Page Up, Page Down | Navigate rows |
 | F1 | Show keyboard and effect reference |
@@ -51,6 +54,12 @@ Track, instrument, row and pattern IDs are hexadecimal and start at 00. Type two
 | 06 | Accent strength, minimum 40 hex |
 | 07, 08 | Send levels A and B, 00–FF |
 | 80–FF | MIDI CC value, 00–7F. Subtract 80 hex from FX for the controller number. For example, CA controls CC 74. |
+
+### Filter envelope
+
+Select Analog or Acid in the instrument panel. Filter Depth is measured in octaves. Positive values raise cutoff, negative values lower it, and zero leaves the original sound unchanged. The orange envelope has its own attack, decay, sustain and release. On Acid it modulates the existing accent sweep. Slides keep the envelope running.
+
+Try a cutoff of 350 Hz, depth +4, a short attack, 0.28 s decay and 0.2 sustain. Set the amp release longer than the filter release to hear the entire sweep after note off.
 
 ## Samples and projects
 

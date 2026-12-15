@@ -417,6 +417,9 @@ impl App {
             && self.confirm.is_none()
             && !ctx.wants_keyboard_input()
             && ctx.input(|i| i.key_pressed(Key::Tab));
+        if ctx.wants_keyboard_input() || self.confirm.is_some() {
+            self.cursor.held = None;
+        }
         if let Some(action) = self.confirm {
             egui::Modal::new(Id::new("confirm")).show(ctx, |ui| {
                 ui.heading("Discard unsaved changes?");

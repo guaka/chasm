@@ -53,6 +53,7 @@ pub struct Cursor {
     anchor: Option<(usize, usize)>,
     digit: Option<u8>,
     scroll: bool,
+    pub held: Option<(Key, f64)>,
 }
 impl Cursor {
     fn bounds(&self) -> (usize, usize, usize, usize) {
@@ -89,8 +90,16 @@ fn note_name(n: Option<u8>) -> String {
 }
 impl App {
     pub fn keys(&mut self, ctx: &Context) {
-        for event in ctx.input(|i| i.events.clone()) {
+        let now = ctx.input(|i| i.time);
+        let mut events = ctx.input(|i| i.events.clone()).into_iter().peekable();
+        while let Some(event) = events.next() {
             match event {
+                // egui has no asterisk key. The keypad emits only text, while
+                // Shift+8 also emits a physical digit event before that text.
+                Event::Text(text) if self.view == View::Pattern && text == "*" => {
+                    self.cursor.held = None;
+                    self.edit(Key::Plus, false, false);
+                }
                 Event::Copy if self.view == View::Pattern => self.copy(),
                 Event::Cut if self.view == View::Pattern => {
                     self.copy();
@@ -104,6 +113,14 @@ impl App {
                     repeat,
                     ..
                 } => {
+                    if self.view == View::Pattern
+                        && matches!(events.peek(),Some(Event::Text(text)) if text=="*")
+                    {
+                        continue;
+                    }
+                    if !repeat {
+                        self.cursor.held = None;
+                    }
                     if m.command {
                         match key {
                             Key::Z => self.undo(),
@@ -129,11 +146,37 @@ impl App {
                                 self.play()
                             }
                         }
-                        _ if self.view == View::Pattern => self.edit(key, m.shift, repeat),
+                        _ if self.view == View::Pattern => {
+                            // macOS may consume native letter repeats for accent menus.
+                            // Use the physical hold duration and ignore OS repeat events.
+                            if self.cursor.field == 0 && (KEYS.contains(&key) || key == Key::Period)
+                            {
+                                if !repeat {
+                                    self.edit(key, m.shift, false);
+                                    self.cursor.held = Some((key, now + 0.32));
+                                }
+                            } else {
+                                self.edit(key, m.shift, repeat);
+                            }
+                        }
                         _ => {}
                     }
                 }
                 _ => {}
+            }
+        }
+        if let Some((key, deadline)) = self.cursor.held {
+            let active = ctx.input(|i| {
+                i.focused && i.key_down(key) && !i.modifiers.command && !i.pointer.any_down()
+            });
+            if !active || self.view != View::Pattern || self.confirm.is_some() {
+                self.cursor.held = None;
+            } else if now >= deadline {
+                self.edit(key, false, false);
+                self.cursor.held = Some((key, now + 0.075));
+                ctx.request_repaint_after(Duration::from_millis(75));
+            } else {
+                ctx.request_repaint_after(Duration::from_secs_f64(deadline - now));
             }
         }
     }
@@ -210,7 +253,7 @@ impl App {
                 }
                 return;
             }
-            Minus => {
+            Slash | Minus => {
                 self.octave = self.octave.saturating_sub(1);
                 return;
             }
@@ -234,7 +277,9 @@ impl App {
         }
         let (row, ch, field) = (c.row, c.ch, c.field);
         let mut cell = self.song.patterns[self.pattern].rows[row][ch];
-        if field == 0 {
+        if field == 0 && key == Period {
+            cell.note = None;
+        } else if field == 0 {
             let n = if key == Semicolon {
                 OFF
             } else if let Some(k) = KEYS.iter().position(|k| *k == key) {
@@ -269,7 +314,10 @@ impl App {
         } else {
             return;
         }
-        self.remember();
+        // One undo restores every row written by a continuous hold.
+        if self.cursor.held.is_none() {
+            self.remember();
+        }
         self.song.patterns[self.pattern].rows[row][ch] = cell;
         self.cursor.select(false);
         self.cursor.row = (row + self.step) % (last + 1);
@@ -539,5 +587,91 @@ impl App {
         if changed {
             self.change();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn press(key: Key) -> Event {
+        Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    #[ignore = "Opens the default audio device with a disconnected MIDI instrument"]
+    fn held_key_and_schism_controls() {
+        let ctx = Context::default();
+        let mut app = App::new(&ctx);
+        app.replace(Song::blank(), None);
+        app.instrument = 7;
+        app.step = 3;
+        let frame = |app: &mut App, time: f64, events: Vec<Event>| {
+            let _ = ctx.run(
+                RawInput {
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.keys(ctx),
+            );
+        };
+        frame(&mut app, 0., vec![press(Key::Z)]);
+        frame(&mut app, 0.2, vec![press(Key::Z)]);
+        assert_eq!(app.cursor.row, 3);
+        frame(&mut app, 0.33, vec![]);
+        frame(&mut app, 0.42, vec![]);
+        let mut up = press(Key::Z);
+        if let Event::Key { pressed, .. } = &mut up {
+            *pressed = false;
+        }
+        frame(&mut app, 0.53, vec![up]);
+        frame(&mut app, 1., vec![]);
+        assert_eq!(app.cursor.row, 9);
+        for r in [0, 3, 6] {
+            assert_eq!(app.song.patterns[0].rows[r][0].note, Some(48));
+        }
+        app.undo();
+        for r in [0, 3, 6] {
+            assert_eq!(app.song.patterns[0].rows[r][0].note, None);
+        }
+        let original = Cell {
+            note: Some(51),
+            instrument: 6,
+            volume: 82,
+            fx: 4,
+            value: 66,
+        };
+        app.song.patterns[0].rows[0][0] = original;
+        frame(&mut app, 1.1, vec![press(Key::Period)]);
+        assert_eq!(
+            app.song.patterns[0].rows[0][0],
+            Cell {
+                note: None,
+                ..original
+            }
+        );
+        assert_eq!(app.cursor.row, 3);
+        frame(
+            &mut app,
+            1.2,
+            vec![press(Key::Slash), Event::Text("/".into())],
+        );
+        assert_eq!(app.octave, 2);
+        app.cursor.field = 2;
+        frame(
+            &mut app,
+            1.3,
+            vec![press(Key::Num8), Event::Text("*".into())],
+        );
+        assert_eq!(app.octave, 3);
+        assert_eq!(app.cursor.digit, None);
+        frame(&mut app, 1.4, vec![Event::Text("*".into())]);
+        assert_eq!(app.octave, 4);
     }
 }

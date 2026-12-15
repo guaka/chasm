@@ -3,6 +3,36 @@ fn slider(ui: &mut Ui, name: &str, x: &mut f32, max: f32) -> bool {
     ui.add(Slider::new(x, 0.0..=max).text(name).max_decimals(3))
         .changed()
 }
+fn envelope(
+    ui: &mut Ui,
+    color: Color32,
+    attack: &mut f32,
+    decay: &mut f32,
+    sustain: &mut f32,
+    release: &mut f32,
+) -> bool {
+    let mut edit = false;
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width() - 2., 55.), Sense::hover());
+    let width = rect.width() / (*attack + *decay + 0.5 + *release);
+    let h = rect.height() - 6.;
+    let p = rect.left_bottom() - vec2(0., 3.);
+    let points = vec![
+        p,
+        p + vec2(*attack * width, -h),
+        p + vec2((*attack + *decay) * width, -*sustain * h),
+        p + vec2(rect.width() - *release * width, -*sustain * h),
+        p + vec2(rect.width(), 0.),
+    ];
+    ui.painter().rect_filled(rect, 3., INK);
+    ui.painter()
+        .add(Shape::line(points, Stroke::new(1.7_f32, color)));
+    edit |= slider(ui, "Attack s", attack, 3.);
+    edit |= slider(ui, "Decay s", decay, 3.);
+    edit |= slider(ui, "Sustain", sustain, 1.);
+    edit |= slider(ui, "Release s", release, 5.);
+
+    edit
+}
 impl App {
     pub fn inspector(&mut self, ui: &mut Ui) {
         ui.spacing_mut().slider_width = 117.;
@@ -178,26 +208,29 @@ impl App {
             }
             if matches!(i.kind, Kind::Analog | Kind::Acid | Kind::Sampler) {
                 ui.separator();
-                label(ui, "ENVELOPE");
-                let (rect, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width() - 2., 55.), Sense::hover());
-                let width = rect.width() / (i.attack + i.decay + 0.5 + i.release);
-                let h = rect.height() - 6.;
-                let p = rect.left_bottom() - vec2(0., 3.);
-                let points = vec![
-                    p,
-                    p + vec2(i.attack * width, -h),
-                    p + vec2((i.attack + i.decay) * width, -i.sustain * h),
-                    p + vec2(rect.width() - i.release * width, -i.sustain * h),
-                    p + vec2(rect.width(), 0.),
-                ];
-                ui.painter().rect_filled(rect, 3., INK);
-                ui.painter()
-                    .add(Shape::line(points, Stroke::new(1.7_f32, AQUA)));
-                edit |= slider(ui, "Attack s", &mut i.attack, 3.);
-                edit |= slider(ui, "Decay s", &mut i.decay, 3.);
-                edit |= slider(ui, "Sustain", &mut i.sustain, 1.);
-                edit |= slider(ui, "Release s", &mut i.release, 5.);
+                if matches!(i.kind, Kind::Analog | Kind::Acid) {
+                    label(ui, "FILTER ENVELOPE");
+                    let e = &mut i.filter_env;
+                    edit|=ui.add(Slider::new(&mut e.depth,-6.0..=6.).text("Depth").suffix(" oct").step_by(0.05)).on_hover_text("Positive opens the filter, negative closes it. Zero bypasses this envelope.").changed();
+                    edit |= envelope(
+                        ui,
+                        PEACH,
+                        &mut e.attack,
+                        &mut e.decay,
+                        &mut e.sustain,
+                        &mut e.release,
+                    );
+                    ui.separator();
+                }
+                label(ui, "AMP ENVELOPE");
+                edit |= envelope(
+                    ui,
+                    AQUA,
+                    &mut i.attack,
+                    &mut i.decay,
+                    &mut i.sustain,
+                    &mut i.release,
+                );
             }
         }
         ui.separator();
@@ -424,7 +457,9 @@ pub fn help(ui: &mut Ui) {
  ("Space / F5 / F8","Toggle playback / restart / stop and silence"),
  ("Z S X D C V G B H N J M","Chromatic notes from C in the selected octave"),
  ("Q 2 W 3 E R 5 T 6 Y 7 U","One octave higher. Use I through ] for the next octave."),
- (";   /   Delete","Note off / clear selected cells"),
+ ("Hold a note","Keep entering it by STEP. Undo restores the whole run."),
+ (".   /   ;   /   Delete","Clear only the note / enter note off / clear selected cells"),
+ ("/   and   *","Lower and raise the octave"),
  ("Arrows / Tab / Shift+Tab","Move by field or track. Shift + arrows selects a rectangle."),
  ("Home / End / Page Up / Page Down","Pattern start / end / jump 16 rows"),
  ("Cmd/Ctrl + C X V Z","Copy, cut, paste and undo tracker edits"),

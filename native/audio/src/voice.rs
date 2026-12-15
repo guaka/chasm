@@ -1,5 +1,6 @@
 use engine::{Cell, Instrument, Kind};
 use fundsp::hacker32::{An, LowpassMode, Svf, U1, WaveSynth, lowpass, saw, square};
+use fundsp::hacker32::{BandpassMode, bandpass};
 use std::f32::consts::TAU;
 
 // One monophonic lane per tracker column. FunDSP prepares its band-limited
@@ -9,8 +10,10 @@ pub(crate) struct Voice {
     saw: An<WaveSynth<U1>>,
     square: An<WaveSynth<U1>>,
     filter: An<Svf<f32, LowpassMode<f32>>>,
+    clap: [An<Svf<f32, BandpassMode<f32>>>; 2],
     age: u64,
-    release: Option<(u64, f32)>,
+    release: Option<(u64, f32, f32)>,
+    filter_level: f32,
     amplitude: f32,
     note: f32,
     velocity: f32,
@@ -30,13 +33,19 @@ impl Voice {
         saw.set_sample_rate(rate as f64);
         square.set_sample_rate(rate as f64);
         filter.set_sample_rate(rate as f64);
+        let mut clap = [bandpass(), bandpass()];
+        for band in &mut clap {
+            band.set_sample_rate(rate as f64);
+        }
         Self {
+            clap,
             saw,
             square,
             filter,
             instrument: None,
             age: 0,
             release: None,
+            filter_level: 0.,
             amplitude: 0.,
             note: 0.,
             velocity: 0.,
@@ -50,7 +59,8 @@ impl Voice {
     }
 
     pub fn off(&mut self) {
-        self.release.get_or_insert((self.age, self.amplitude));
+        self.release
+            .get_or_insert((self.age, self.amplitude, self.filter_level));
     }
 
     pub fn start(&mut self, cell: Cell, inst: &Instrument) {
@@ -68,24 +78,37 @@ impl Voice {
             self.age = 0;
             self.release = None;
             self.amplitude = 0.;
+            self.filter_level = 0.;
             self.sample_pos = 0.;
             self.pitch_hz = 0.;
             self.saw.reset();
             self.square.reset();
             self.filter.reset();
+            for band in &mut self.clap {
+                band.reset();
+            }
         } else {
             self.release = None;
         }
     }
 
-    fn envelope(&mut self, t: f32, inst: &Instrument) -> f32 {
-        if let Some((at, level)) = self.release {
-            (level * (1. - (self.age - at) as f32 / (inst.release * self.hz).max(1.))).max(0.)
-        } else if t < inst.attack {
-            t / inst.attack
+    fn envelope(
+        &self,
+        t: f32,
+        attack: f32,
+        decay: f32,
+        sustain: f32,
+        release: f32,
+        filter: bool,
+    ) -> f32 {
+        if let Some((at, amp, cutoff)) = self.release {
+            let level = if filter { cutoff } else { amp };
+            (level * (1. - (self.age - at) as f32 / (release * self.hz).max(1.))).max(0.)
+        } else if t < attack {
+            t / attack
         } else {
-            let frac = ((t - inst.attack) / inst.decay.max(1. / self.hz)).min(1.);
-            1. + frac * (inst.sustain - 1.)
+            let frac = ((t - attack) / decay.max(1. / self.hz)).min(1.);
+            1. + frac * (sustain - 1.)
         }
     }
 
@@ -140,12 +163,30 @@ impl Voice {
             }
             Kind::Hat => hi * 0.55 * (-49. * t).exp(),
             Kind::Clap => {
-                let burst = if t < 0.042 {
-                    (-180. * (t % 0.014)).exp()
+                // Keep the hands a few milliseconds apart even at high notes.
+                // Pitch moves the two bands instead of collapsing the flams.
+                let seconds = self.age as f32 / self.hz;
+                let tune = (4. * ratio).sqrt().clamp(0.65, 1.65);
+                let body = self.clap[0].tick(&[noise, 1080. * tune, 1.65].into())[0];
+                let snap =
+                    self.clap[1].tick(&[noise, (2750. * tune).min(self.hz * 0.4), 0.85].into())[0];
+                let (onset, level) = if seconds < 0.009 {
+                    (0., 0.72)
+                } else if seconds < 0.020 {
+                    (0.009, 0.91)
+                } else if seconds < 0.033 {
+                    (0.020, 0.68)
                 } else {
-                    0.
+                    (0.033, 1.)
                 };
-                hi * (0.45 * burst + 0.24 * (-11. * t).exp())
+                let dt = seconds - onset;
+                let hit = level * (-310. * dt).exp();
+                // The room opens on the final strike and loses treble first.
+                let tail = (seconds - 0.033).max(0.);
+                let room = (tail * 1400.).min(1.) * (-23. * tail).exp();
+                (body * (1.65 * hit + 0.92 * room)
+                    + snap * (1.18 * hit + 0.48 * room * (-34. * tail).exp()))
+                .tanh()
             }
             _ => 0.,
         }
@@ -161,7 +202,14 @@ impl Voice {
         self.amplitude = if drum && self.release.is_none() {
             1.
         } else {
-            self.envelope(t, inst)
+            self.envelope(
+                t,
+                inst.attack,
+                inst.decay,
+                inst.sustain,
+                inst.release,
+                false,
+            )
         };
         if self.release.is_some() && self.amplitude <= 0. {
             self.instrument = None;
@@ -184,7 +232,10 @@ impl Voice {
                         .filter_mono(self.pitch_hz * (inst.detune / 1200.).exp2());
                     (0.6 * a + 0.4 * b, 1. + inst.lfo * (TAU * 4. * t).sin())
                 };
-                let cutoff = (inst.cutoff * env).clamp(20., 0.43 * self.hz);
+                let e = &inst.filter_env;
+                self.filter_level = self.envelope(t, e.attack, e.decay, e.sustain, e.release, true);
+                let sweep = (e.depth * self.filter_level).exp2();
+                let cutoff = (inst.cutoff * env * sweep).clamp(20., 0.43 * self.hz);
                 let q = 0.65 + inst.resonance * 8.;
                 self.filter.tick(&[sig, cutoff, q].into())[0].tanh()
             }
@@ -193,5 +244,73 @@ impl Voice {
         };
         self.age += 1;
         raw * self.amplitude * self.velocity * (1. + self.accent)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clap_keeps_separate_attacks_at_different_pitches() {
+        for key in [36, 60] {
+            let mut v = Voice::new(48000);
+            let bank = [Instrument::preset(Kind::Clap)];
+            v.start(
+                Cell {
+                    note: Some(key),
+                    ..Cell::default()
+                },
+                &bank[0],
+            );
+            let audio: Vec<_> = (0..12000).map(|_| v.render(&bank)).collect();
+            let energy = |ms: usize| {
+                audio[ms * 48..(ms + 2) * 48]
+                    .iter()
+                    .map(|x| x * x)
+                    .sum::<f32>()
+            };
+            for onset in [9, 20, 33] {
+                assert!(energy(onset) > 4. * energy(onset - 3));
+            }
+            assert!(energy(60) > energy(150) * 5.);
+            assert!(energy(60) > 0.001);
+        }
+    }
+
+    #[test]
+    fn filter_releases_from_current_level_independently_of_amplitude() {
+        for kind in [Kind::Acid, Kind::Analog] {
+            let mut v = Voice::new(48000);
+            let mut i = Instrument::preset(kind);
+            i.attack = 0.;
+            i.sustain = 1.;
+            i.release = 1.;
+            i.filter_env.attack = 0.1;
+            i.filter_env.release = 0.05;
+            i.filter_env.depth = -2.;
+            let bank = [i];
+            v.start(
+                Cell {
+                    note: Some(48),
+                    ..Cell::default()
+                },
+                &bank[0],
+            );
+            for _ in 0..=2400 {
+                v.render(&bank);
+            }
+            assert!((v.filter_level - 0.5).abs() < 0.001);
+            v.off();
+            for _ in 0..=1200 {
+                v.render(&bank);
+            }
+            assert!((v.filter_level - 0.25).abs() < 0.001);
+            for _ in 0..1200 {
+                v.render(&bank);
+            }
+            assert_eq!(v.filter_level, 0.);
+            assert!(v.amplitude > 0.9);
+        }
     }
 }

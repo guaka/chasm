@@ -119,7 +119,29 @@ pub struct Sample {
     pub pcm: Arc<[f32]>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FilterEnvelope {
+    /// Signed peak cutoff displacement, in octaves.
+    pub depth: f32,
+    pub attack: f32,
+    pub decay: f32,
+    pub sustain: f32,
+    pub release: f32,
+}
+impl Default for FilterEnvelope {
+    fn default() -> Self {
+        Self {
+            depth: 0.,
+            attack: 0.005,
+            decay: 0.28,
+            sustain: 0.2,
+            release: 0.16,
+        }
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Instrument {
+    #[serde(default)]
+    pub filter_env: FilterEnvelope,
     pub name: String,
     pub kind: Kind,
     pub sample: Option<Sample>,
@@ -143,6 +165,7 @@ pub struct Instrument {
 impl Default for Instrument {
     fn default() -> Self {
         Self {
+            filter_env: FilterEnvelope::default(),
             name: "Analog".into(),
             kind: Kind::Analog,
             sample: None,
@@ -268,9 +291,18 @@ impl Song {
                     && unit(&i.sustain)
                     && unit(&i.resonance)
                     && (20.0..=20000.).contains(&i.cutoff)
-                    && [i.attack, i.decay, i.release]
-                        .iter()
-                        .all(|v| (0.0..=10.).contains(v)),
+                    && unit(&i.filter_env.sustain)
+                    && i.filter_env.depth.abs() <= 6.
+                    && [
+                        i.attack,
+                        i.decay,
+                        i.release,
+                        i.filter_env.attack,
+                        i.filter_env.decay,
+                        i.filter_env.release
+                    ]
+                    .iter()
+                    .all(|v| (0.0..=10.).contains(v)),
                 "Invalid settings for {}",
                 i.name
             );

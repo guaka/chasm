@@ -89,3 +89,17 @@ fn web_song_order_and_note_off() {
         Song::from_json(json).unwrap();
     }
 }
+
+#[test]
+fn filter_envelope_compatibility() {
+    let mut json = serde_json::to_value(Song::default()).unwrap();
+    let instrument = json["instruments"][3].as_object_mut().unwrap();
+    instrument.remove("filter_env");
+    let mut old = Song::from_json(&json.to_string()).unwrap();
+    assert_eq!(old.instruments[3].filter_env.depth, 0.);
+    old.instruments[3].filter_env.depth = -3.5;
+    let restored = Song::from_json(&serde_json::to_string(&old).unwrap()).unwrap();
+    assert_eq!(restored.instruments[3].filter_env.depth, -3.5);
+    old.instruments[3].filter_env.sustain = 1.5;
+    assert!(old.validate().is_err());
+}
