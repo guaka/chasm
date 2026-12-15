@@ -159,9 +159,11 @@ impl App {
             );
         } else {
             label(ui, "VOICE");
+            let percussion = matches!(i.kind, Kind::Kick | Kind::Snare | Kind::Clap | Kind::Hat);
+            let range = if percussion { 48. } else { 24. };
             edit |= ui
                 .add(
-                    Slider::new(&mut i.pitch, -24.0..=24.)
+                    Slider::new(&mut i.pitch, -range..=range)
                         .text("Pitch")
                         .step_by(1.),
                 )
@@ -193,7 +195,7 @@ impl App {
                     });
                 }
                 _ => {
-                    label(ui, "Percussion voices are tuned to C-2.");
+                    label(ui, "C-2 is the root. Pitch adjusts ±4 octaves.");
                 }
             }
             if matches!(i.kind, Kind::Analog | Kind::Acid | Kind::Sampler) {

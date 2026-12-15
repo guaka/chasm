@@ -10,7 +10,7 @@ pub(crate) struct Voice {
     saw: An<WaveSynth<U1>>,
     square: An<WaveSynth<U1>>,
     filter: An<Svf<f32, LowpassMode<f32>>>,
-    clap: [An<Svf<f32, BandpassMode<f32>>>; 2],
+    drum_bands: [An<Svf<f32, BandpassMode<f32>>>; 2],
     age: u64,
     release: Option<(u64, f32, f32)>,
     filter_level: f32,
@@ -21,7 +21,7 @@ pub(crate) struct Voice {
     sample_pos: f64,
     pitch_hz: f32,
     noise: u32,
-    last_noise: f32,
+    drum_phase: f32,
     hz: f32,
 }
 
@@ -33,12 +33,12 @@ impl Voice {
         saw.set_sample_rate(rate as f64);
         square.set_sample_rate(rate as f64);
         filter.set_sample_rate(rate as f64);
-        let mut clap = [bandpass(), bandpass()];
-        for band in &mut clap {
+        let mut drum_bands = [bandpass(), bandpass()];
+        for band in &mut drum_bands {
             band.set_sample_rate(rate as f64);
         }
         Self {
-            clap,
+            drum_bands,
             saw,
             square,
             filter,
@@ -53,7 +53,7 @@ impl Voice {
             sample_pos: 0.,
             pitch_hz: 0.,
             noise: 0x12ab34cd,
-            last_noise: 0.,
+            drum_phase: 0.,
             hz: rate as f32,
         }
     }
@@ -81,10 +81,11 @@ impl Voice {
             self.filter_level = 0.;
             self.sample_pos = 0.;
             self.pitch_hz = 0.;
+            self.drum_phase = 0.;
             self.saw.reset();
             self.square.reset();
             self.filter.reset();
-            for band in &mut self.clap {
+            for band in &mut self.drum_bands {
                 band.reset();
             }
         } else {
@@ -139,50 +140,75 @@ impl Voice {
         value
     }
 
+    // Keep tonal pitches exact until close to Nyquist. Compress the upper
+    // partials of noisy percussion earlier so their bands still move at C-8.
+    fn drum_frequency(&self, frequency: f32, knee: f32) -> f32 {
+        let knee = self.hz * knee;
+        if frequency <= knee {
+            return frequency;
+        }
+        let span = self.hz * 0.43 - knee;
+        let excess = frequency - knee;
+        knee + span * excess / (span + excess)
+    }
+
+    fn drum_tone(&mut self, frequency: f32) -> f32 {
+        let out = (TAU * self.drum_phase).sin();
+        self.drum_phase =
+            (self.drum_phase + self.drum_frequency(frequency, 0.28) / self.hz).fract();
+        out
+    }
+
+    fn drum_band(&mut self, index: usize, noise: f32, frequency: f32, q: f32) -> f32 {
+        let center = self.drum_frequency(frequency, 0.10);
+        // Compensate for narrower bandwidth when transposing down.
+        let gain = (1080. / center).sqrt().clamp(0.65, 3.);
+        self.drum_bands[index].tick(&[noise, center, q].into())[0] * gain
+    }
+
     fn drum(&mut self, kind: Kind, t: f32, ratio: f32) -> f32 {
         self.noise ^= self.noise << 13;
         self.noise ^= self.noise >> 17;
         self.noise ^= self.noise << 5;
         let noise = (self.noise as i32) as f32 / 2147483648.;
-        let hi = noise - self.last_noise;
-        self.last_noise = noise;
-        // MIDI drum notes are centered around C2, two octaves below sample root.
-        let t = t * (4. * ratio).clamp(0.25, 4.);
+        // C-2 is the reference pitch. Keep decay and clap timing in real
+        // seconds so even very high notes retain a full transient and body.
+        let tune = 4. * ratio;
         if t > 1. {
             self.instrument = None;
             return 0.;
         }
         match kind {
-            // Integrate an exponentially decaying pitch sweep.
             Kind::Kick => {
-                (TAU * (49. * t + 3.2 * (1. - (-57. * t).exp()))).sin() * (-7. * t).exp()
-                    + noise * 0.15 * (-680. * t).exp()
+                let tone = self.drum_tone((49. + 182.4 * (-57. * t).exp()) * tune);
+                tone * (-7. * t).exp() + noise * 0.15 * (-680. * t).exp()
             }
             Kind::Snare => {
-                noise * (-17. * t).exp() * 0.82 + (TAU * 183. * t).sin() * 0.65 * (-26. * t).exp()
+                let tone = self.drum_tone(183. * tune);
+                let wire = self.drum_band(0, noise, 3100. * tune, 0.9);
+                (noise * 0.48 + wire * 0.85) * (-17. * t).exp() + tone * 0.65 * (-26. * t).exp()
             }
-            Kind::Hat => hi * 0.55 * (-49. * t).exp(),
+            Kind::Hat => {
+                let bell = self.drum_band(0, noise, 3350. * tune, 2.4);
+                let sizzle = self.drum_band(1, noise, 8250. * tune, 1.3);
+                (0.44 * bell + 0.9 * sizzle) * (-49. * t).exp()
+            }
             Kind::Clap => {
-                // Keep the hands a few milliseconds apart even at high notes.
-                // Pitch moves the two bands instead of collapsing the flams.
-                let seconds = self.age as f32 / self.hz;
-                let tune = (4. * ratio).sqrt().clamp(0.65, 1.65);
-                let body = self.clap[0].tick(&[noise, 1080. * tune, 1.65].into())[0];
-                let snap =
-                    self.clap[1].tick(&[noise, (2750. * tune).min(self.hz * 0.4), 0.85].into())[0];
-                let (onset, level) = if seconds < 0.009 {
+                let body = self.drum_band(0, noise, 1080. * tune, 1.65);
+                let snap = self.drum_band(1, noise, 2750. * tune, 0.85);
+                let (onset, level) = if t < 0.009 {
                     (0., 0.72)
-                } else if seconds < 0.020 {
+                } else if t < 0.020 {
                     (0.009, 0.91)
-                } else if seconds < 0.033 {
+                } else if t < 0.033 {
                     (0.020, 0.68)
                 } else {
                     (0.033, 1.)
                 };
-                let dt = seconds - onset;
+                let dt = t - onset;
                 let hit = level * (-310. * dt).exp();
                 // The room opens on the final strike and loses treble first.
-                let tail = (seconds - 0.033).max(0.);
+                let tail = (t - 0.033).max(0.);
                 let room = (tail * 1400.).min(1.) * (-23. * tail).exp();
                 (body * (1.65 * hit + 0.92 * room)
                     + snap * (1.18 * hit + 0.48 * room * (-34. * tail).exp()))
@@ -261,6 +287,73 @@ impl Voice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kick_and_snare_double_per_octave_above_the_old_limit() {
+        for (kind, root) in [(Kind::Kick, 49.), (Kind::Snare, 183.)] {
+            for octave in 0..=8 {
+                let mut v = Voice::new(48000);
+                let mut inst = Instrument::preset(kind);
+                inst.pitch = 12.;
+                v.start(
+                    Cell {
+                        note: Some(octave * 12),
+                        ..Cell::default()
+                    },
+                    &inst,
+                );
+                // Measure oscillator phase after the kick sweep has settled.
+                v.age = 24000;
+                for _ in 0..4800 {
+                    v.render(std::slice::from_ref(&inst));
+                }
+                let mut cycles = 0.;
+                for _ in 0..4800 {
+                    let before = v.drum_phase;
+                    v.render(std::slice::from_ref(&inst));
+                    cycles += (v.drum_phase - before).rem_euclid(1.) as f64;
+                }
+                let expected = root * 2_f64.powi(octave as i32 - 2);
+                assert!(
+                    (cycles * 10. - expected).abs() < expected * 0.001,
+                    "{kind:?} C-{octave}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn noise_percussion_gets_brighter_across_the_keyboard() {
+        for kind in [Kind::Hat, Kind::Clap] {
+            let mut last = 0.;
+            for octave in 0..=8 {
+                let mut v = Voice::new(48000);
+                let bank = [Instrument::preset(kind)];
+                v.start(
+                    Cell {
+                        note: Some(12 + octave * 12),
+                        ..Cell::default()
+                    },
+                    &bank[0],
+                );
+                let mut prev = 0.;
+                let mut energy = 0.;
+                let mut diff = 0.;
+                for _ in 0..9600 {
+                    let x = v.render(&bank);
+                    diff += (x - prev) * (x - prev);
+                    energy += x * x;
+                    prev = x;
+                }
+                let brightness = diff / energy;
+                assert!(
+                    energy > 0. && brightness > last,
+                    "{kind:?} C-{octave}: {brightness} after {last}"
+                );
+                last = brightness;
+            }
+        }
+    }
 
     #[test]
     fn clap_keeps_separate_attacks_at_different_pitches() {

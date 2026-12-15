@@ -55,6 +55,10 @@ Track, instrument, row and pattern IDs are hexadecimal and start at 00. Type two
 | 07, 08 | Send levels A and B, 00–FF |
 | 80–FF | MIDI CC value, 00–7F. Subtract 80 hex from FX for the controller number. For example, CA controls CC 74. |
 
+### Percussion tuning
+
+Kick, snare, hat and clap use C-2 as their reference. Play notes across the keyboard or transpose with Pitch (±48 semitones). Kick and snare bodies follow equal temperament. The hat, snare wires and clap shift their noise bands, with the highest frequencies compressed as they approach the sample rate limit. Tuning leaves the decay time and clap spacing intact.
+
 ### Filter envelope
 
 Select Analog, Acid or Sampler in the instrument panel. Samples play dry by default. Moving cutoff, resonance or the filter envelope enables the sampler low-pass filter. Uncheck it to bypass without losing settings. The sample browser auditions the raw file. Use Test in the instrument panel to audition the processed sound. Filter Depth is measured in octaves. Positive values raise cutoff, negative values lower it, and zero leaves the original sound unchanged. The orange envelope has its own attack, decay, sustain and release. On Acid it modulates the existing accent sweep. Slides keep the envelope running.
