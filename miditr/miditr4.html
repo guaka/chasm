@@ -631,6 +631,10 @@
                 </select>
             </div>
             <div class="header-group">
+                <button id="testMidiButton" type="button">Test MIDI (1–16)</button>
+                <span id="midiSendStatus" role="status" style="font-size: 12px;">No notes sent</span>
+            </div>
+            <div class="header-group">
                 <label>Sync:</label>
                 <select id="syncModeSelect" style="width: 100px;">
                     <option value="off">Off</option>
@@ -1005,7 +1009,61 @@
                 : Math.min(trackIndex, 15);
             const status = on ? 0x90 : 0x80;
             if (on && state.isPlaying) playbackChannels.add(midiChannel);
-            state.midiManager.midiOutput.send([status + midiChannel, note, velocity], eventTimeMs);
+            const output = state.midiManager.midiOutput;
+            try {
+                output.send([status + midiChannel, note, velocity], eventTimeMs);
+                if (on) {
+                    document.getElementById('midiSendStatus').textContent =
+                        `${output.name}: sent note ${note}, Ch ${midiChannel + 1}, velocity ${velocity}`;
+                }
+            } catch (error) {
+                document.getElementById('midiSendStatus').textContent = `MIDI error: ${error.message}`;
+                console.error('MIDI note send failed', error);
+            }
+        }
+
+        // Use the same note and timing as the direct CoreMIDI channel test.
+        // Keep a reference to this output so note-offs reach it even if selection changes.
+        async function testMidiOutput() {
+            const button = document.getElementById('testMidiButton');
+            const status = document.getElementById('midiSendStatus');
+            const output = state.midiManager?.midiOutput;
+            if (!output) {
+                status.textContent = 'Select a MIDI device first';
+                return;
+            }
+            button.disabled = true;
+            status.textContent = `${output.name}: opening MIDI port…`;
+            let openTimeout;
+            try {
+                await Promise.race([
+                    output.open(),
+                    new Promise((resolve, reject) => {
+                        openTimeout = setTimeout(() => reject(new Error(
+                            'MIDI port did not open. Reconnect the SH-4d and reload this page.'
+                        )), 4000);
+                    })
+                ]);
+                clearTimeout(openTimeout);
+                for (let channel = 0; channel < 16; channel++) {
+                    if (output.state === 'disconnected') throw new Error('Device disconnected');
+                    status.textContent = `${output.name}: testing Ch ${channel + 1}, C4, velocity 80`;
+                    try {
+                        output.send([0x90 + channel, 60, 80]);
+                        await new Promise(resolve => setTimeout(resolve, 500));
+                    } finally {
+                        output.send([0x80 + channel, 60, 0]);
+                    }
+                    await new Promise(resolve => setTimeout(resolve, 250));
+                }
+                status.textContent = `${output.name}: sent test notes on Ch 1–16`;
+            } catch (error) {
+                status.textContent = `MIDI test failed: ${error.message}`;
+                console.error('MIDI test failed', error);
+            } finally {
+                clearTimeout(openTimeout);
+                button.disabled = false;
+            }
         }
 
         function sendMIDIProgramChange(midiChannel, program) {
@@ -3796,6 +3854,7 @@
         
         // MIDI device selector
         document.getElementById('midiDeviceSelect').addEventListener('change', onMidiDeviceChange);
+        document.getElementById('testMidiButton').addEventListener('click', testMidiOutput);
 
         document.getElementById('bpmInput').addEventListener('input', (e) => {
             const newBpm = parseInt(e.target.value) || 125;
