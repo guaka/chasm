@@ -100,7 +100,7 @@ Use **F7 → 3D depth** to adjust curved video screens and perspective in Horizo
 
 **F7** has one row per track. Click **+** to enable its visual layer or choose a source directly. Drag opacity, size, X or Y across enabled tracks to adjust several at once. Double-click a fader to reset it. **M** and **S** mute and solo the picture independently of the audio controls. Tracks silenced in F3 stay hidden. **Off** removes a layer.
 
-Select a track name for settings and layer order. Drag the corner preview to position the selected layer or click **Center** to reset its position. The arrows move it forward and backward. Projects, autosave and MP4 export use the same visual mix.
+Select a track name for settings and layer order. Drag inside the preview to move the selected layer. Drag a corner handle to resize it proportionally between 10% and 200%. Both gestures work in **Large preview** too. Click **Center** to reset the position. The arrows move it forward and backward. Projects, autosave and MP4 export use the same visual mix.
 
 **F9** opens the separate video player. Search [Wikimedia Commons](https://commons.wikimedia.org/) or open a local clip. Each search page shows CC0, CC BY and CC BY-SA matches sorted by duration. Import uses FFmpeg (`brew install ffmpeg` on macOS) and takes up to the first six seconds at 512×288 and 20 fps. Click a title, then Preview. Copy credit includes source and license links. Check the original file page for reuse terms.
 

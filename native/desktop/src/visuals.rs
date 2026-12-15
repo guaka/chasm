@@ -1,4 +1,5 @@
 use super::*;
+mod handles;
 mod mix;
 use std::f32::consts::TAU;
 
@@ -92,11 +93,6 @@ fn layer_rect(canvas: Rect, layer: &VideoLayer) -> Rect {
         canvas.lerp_inside(vec2(layer.center[0], layer.center[1])),
         canvas.size() * layer.scale,
     )
-}
-
-fn move_layer(layer: &mut VideoLayer, delta: Vec2, canvas: Rect) {
-    layer.center[0] = (layer.center[0] + delta.x / canvas.width()).clamp(0., 1.);
-    layer.center[1] = (layer.center[1] + delta.y / canvas.height()).clamp(0., 1.);
 }
 
 impl Stage {
@@ -256,27 +252,9 @@ impl App {
                 .iter_mut()
                 .find(|l| l.track == track)
                 .unwrap();
-            if hit.dragged() {
-                move_layer(layer, hit.drag_delta(), r);
+            if handles::interact(ui, &hit, r, layer) {
                 self.dirty = true;
                 self.revision += 1;
-            }
-            if hit.hovered() || hit.dragged() {
-                let p = ui.painter_at(r);
-                p.rect_stroke(
-                    layer_rect(r, layer),
-                    3.,
-                    Stroke::new(1.0_f32, AQUA),
-                    StrokeKind::Inside,
-                );
-                p.text(
-                    r.min + vec2(6., 6.),
-                    Align2::LEFT_TOP,
-                    format!("MOVE  {track:02X}"),
-                    FontId::monospace(11.),
-                    LIME,
-                );
-                ui.ctx().set_cursor_icon(CursorIcon::Move);
             }
         }
         if hit.clicked() {
@@ -286,7 +264,7 @@ impl App {
             self.view = View::Visuals;
         }
         if mini {
-            hit.on_hover_text("Click for F7 · Double-click for fullscreen · Drag to move");
+            hit.on_hover_text("Drag to move · Drag a corner to resize · Click for F7 · Double-click for fullscreen");
         }
     }
 
