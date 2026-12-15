@@ -4,13 +4,40 @@ use serde_json::Value;
 
 impl Song {
     pub fn from_json(text: &str) -> Result<Self> {
-        let json: Value = serde_json::from_str(text)?;
-        let song = if json.get("version").is_some() {
+        Self::from_value(serde_json::from_str(text)?)
+    }
+
+    pub fn from_value(json: Value) -> Result<Self> {
+        let mut song = if json.get("version").is_some() {
             serde_json::from_value(json)?
         } else {
             legacy(&json)?
         };
         song.validate()?;
+        // Sessions made before the layer mixer have attached videos but no
+        // routing. Early autosaves also wrote an empty list on first edit.
+        if song.video_layers.is_empty()
+            && !song.video_layers_cleared
+            && song.instruments.iter().any(|i| i.video.is_some())
+        {
+            for ch in 0..song.tracks.len() {
+                if song.instruments[ch].video.is_some()
+                    || song.patterns.iter().any(|p| {
+                        p.rows.iter().take(p.track_length(ch)).any(|row| {
+                            let c = row[ch];
+                            song.instruments[c.instrument].video.is_some()
+                                && std::iter::once(c.note)
+                                    .chain(c.extra_notes)
+                                    .flatten()
+                                    .any(|n| n < OFF)
+                        })
+                    })
+                {
+                    song.add_video_layer(ch);
+                    song.video_layers.last_mut().unwrap().source = LayerSource::Instrument;
+                }
+            }
+        }
         Ok(song)
     }
 }
@@ -151,4 +178,47 @@ fn parse_note(text: &str) -> Result<Option<u8>> {
     let n = 12 * (1 + oct.parse::<u8>()? as i32) + key + offset;
     ensure!((0..=127).contains(&n), "Out of range {text}");
     Ok(Some(n as u8))
+}
+
+#[test]
+fn migrate_video_tracks_once_including_nondefault_instruments() {
+    let mut song = Song::blank();
+    for ch in [6, 7, 8] {
+        song.instruments[ch].video = Some(Video::default());
+    }
+    song.patterns[0].rows[2][4].instrument = 6;
+    song.patterns[0].rows[2][4].note = Some(60);
+    let mut legacy = serde_json::to_value(song).unwrap();
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("video_layers_cleared");
+    assert_eq!(
+        Song::from_value(legacy.clone()).unwrap().video_layers.len(),
+        4
+    );
+    legacy.as_object_mut().unwrap().remove("video_layers");
+    let mut restored = Song::from_value(legacy).unwrap();
+    assert_eq!(
+        restored
+            .video_layers
+            .iter()
+            .map(|l| l.track)
+            .collect::<Vec<_>>(),
+        [4, 6, 7, 8]
+    );
+    assert!(
+        restored
+            .video_layers
+            .iter()
+            .all(|l| l.source == LayerSource::Instrument)
+    );
+    restored.video_layers.clear();
+    restored.video_layers_cleared = true;
+    assert!(
+        Song::from_value(serde_json::to_value(restored).unwrap())
+            .unwrap()
+            .video_layers
+            .is_empty()
+    );
 }

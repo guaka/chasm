@@ -287,6 +287,7 @@ impl App {
             self.remember();
             if delta == 0 {
                 self.song.video_layers.remove(index);
+                self.song.video_layers_cleared = self.song.video_layers.is_empty();
             } else {
                 self.song
                     .video_layers

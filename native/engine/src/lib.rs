@@ -60,6 +60,8 @@ pub struct Song {
     #[serde(default)]
     pub video_layers: Vec<VideoLayer>,
     #[serde(default)]
+    pub video_layers_cleared: bool,
+    #[serde(default)]
     pub master_scene: usize,
     pub version: u32,
     pub bpm: f64,
@@ -422,6 +424,7 @@ impl Song {
             } else {
                 LayerSource::Orbit
             };
+            self.video_layers_cleared = false;
             self.video_layers.push(VideoLayer {
                 source,
                 track,
@@ -463,6 +466,7 @@ impl Song {
             master: 0.75,
             master_fx: MasterFx::default(),
             video_layers: Vec::new(),
+            video_layers_cleared: false,
             master_scene: 0,
             returns: TimeFx::default(),
             midi_clock: true,

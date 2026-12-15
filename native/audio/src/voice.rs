@@ -14,6 +14,7 @@ pub(super) struct VideoClock {
     age: u64,
     cursor: f64,
     frame: usize,
+    wrapped: bool,
 }
 
 impl VideoClock {
@@ -46,7 +47,8 @@ impl VideoClock {
             return None;
         }
         // Snap tiny accumulated floating point errors at beat boundaries.
-        if self.cursor + 1e-6 >= len as f64 {
+        self.wrapped = self.cursor + 1e-6 >= len as f64;
+        if self.wrapped {
             if !inst.video_loop {
                 return None;
             }
@@ -89,6 +91,35 @@ impl VideoClock {
     }
 }
 
+// Two milliseconds in output samples, independent of transpose and tempo.
+// The new source advances from its first sample even during the transition.
+#[derive(Default)]
+struct EdgeFade {
+    last: f32,
+    from: f32,
+    left: u32,
+    length: u32,
+    video: bool,
+    pitched: bool,
+}
+impl EdgeFade {
+    fn begin(&mut self, rate: f32) {
+        self.from = self.last;
+        self.length = (rate * 0.002).round().max(1.) as u32;
+        self.left = self.length;
+    }
+    fn apply(&mut self, value: f32) -> f32 {
+        self.last = if self.left == 0 {
+            value
+        } else {
+            let t = 1. - self.left as f32 / self.length as f32;
+            self.left -= 1;
+            self.from + (value - self.from) * t * t * (3. - 2. * t)
+        };
+        self.last
+    }
+}
+
 // One independently gated voice per note slot. FunDSP prepares its band-limited
 // wavetables here, before the device stream starts.
 pub(crate) struct Voice {
@@ -105,6 +136,7 @@ pub(crate) struct Voice {
     velocity: f32,
     accent: f32,
     sample_pos: f64,
+    edge: EdgeFade,
     video: Option<VideoClock>,
     pitch_hz: f32,
     noise: u32,
@@ -138,6 +170,7 @@ impl Voice {
             velocity: 0.,
             accent: 0.,
             sample_pos: 0.,
+            edge: EdgeFade::default(),
             video: None,
             pitch_hz: 0.,
             noise: 0x12ab34cd,
@@ -147,12 +180,13 @@ impl Voice {
     }
 
     pub fn silence(&mut self) {
+        self.edge = EdgeFade::default();
         self.instrument = None;
         self.video = None;
     }
 
     pub fn active(&self) -> bool {
-        self.instrument.is_some() || self.video.is_some()
+        self.instrument.is_some() || self.video.is_some() || self.edge.left > 0
     }
 
     pub fn off(&mut self) {
@@ -371,6 +405,25 @@ impl Voice {
     }
 
     pub fn render_at(&mut self, instruments: &[Instrument], bpm: f64) -> f32 {
+        let kind = self
+            .instrument
+            .and_then(|id| instruments.get(id))
+            .map(|i| i.kind);
+        // Keep first strikes and drum transients intact. When a pitched voice
+        // restarts, fade from the last audible level instead of snapping to zero.
+        let replacement = self.age == 0 && self.edge.last != 0. && self.edge.pitched;
+        let output = self.render_inner(instruments, bpm);
+        let video = kind == Some(Kind::Video) && self.video.is_some();
+        let boundary = video && self.video.as_ref().is_some_and(|c| c.age == 1 || c.wrapped);
+        if replacement || boundary || (self.edge.video && !video) {
+            self.edge.begin(self.hz);
+        }
+        self.edge.video = video;
+        self.edge.pitched = matches!(kind,Some(k) if !matches!(k,Kind::Sampler|Kind::Midi|Kind::Kick|Kind::Snare|Kind::Clap|Kind::Hat));
+        self.edge.apply(output)
+    }
+
+    fn render_inner(&mut self, instruments: &[Instrument], bpm: f64) -> f32 {
         // Video attachment may outlive a drum, MIDI event or short sample.
         let mut video_audio = 0.;
         if let Some(clock) = &mut self.video {

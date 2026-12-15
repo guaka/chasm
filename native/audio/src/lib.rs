@@ -850,7 +850,17 @@ mod tests {
             let frame = 5 - i % 4;
             assert_eq!(player.video_frame(), Some((0, frame)));
             let expected = (frame + 1) as f32 / 16. * 100. / 127. * 0.6;
-            assert!(out.iter().all(|x| (x - expected).abs() < 1e-6));
+            let fade = if i % 4 == 0 { 96 } else { 0 };
+            assert!(out[fade..].iter().all(|x| (x - expected).abs() < 1e-6));
+            if fade > 0 {
+                let previous = if i == 0 {
+                    0.
+                } else {
+                    3. / 16. * 100. / 127. * 0.6
+                };
+                assert!((out[0] - previous).abs() < 1e-6);
+                assert!(out[..=fade].windows(2).all(|p| (p[1] - p[0]).abs() < 0.004));
+            }
         }
         player.stop();
         rt.fill(&mut out, 1, Duration::ZERO);
@@ -941,8 +951,94 @@ mod tests {
             .collect();
         drop(reader);
         std::fs::remove_file(path).unwrap();
-        for (frame, x) in pcm.iter().step_by(6000).enumerate() {
+        assert_eq!(pcm[0], 0);
+        assert!(pcm[1] > 0);
+        assert!(pcm[..=96].windows(2).all(|p| p[1].abs_diff(p[0]) < 100));
+        for (frame, x) in pcm.iter().skip(96).step_by(6000).enumerate() {
             assert_eq!(*x, (((frame + 3) as f32 / 16.) * 32767.).round() as i16);
+        }
+    }
+
+    #[test]
+    fn ringing_factory_keys_restart_from_the_last_sample() {
+        let song = Song::blank();
+        for (id, inst) in song.instruments.iter().enumerate() {
+            if matches!(
+                inst.kind,
+                Kind::Sampler
+                    | Kind::Midi
+                    | Kind::Video
+                    | Kind::Clap
+                    | Kind::Kick
+                    | Kind::Hat
+                    | Kind::Snare
+            ) {
+                continue;
+            }
+            let mut voice = Voice::new(48000);
+            let hit = Cell {
+                instrument: id,
+                note: Some(60),
+                volume: 127,
+                ..Default::default()
+            };
+            voice.start(hit, inst);
+            let previous = (0..4800)
+                .map(|_| voice.render_at(&song.instruments, 120.))
+                .skip(240)
+                .find(|v| v.abs() > 0.05)
+                .unwrap();
+            voice.start(
+                Cell {
+                    note: Some(64),
+                    ..hit
+                },
+                inst,
+            );
+            let first = voice.render_at(&song.instruments, 120.);
+            assert_eq!(first, previous, "{:?}", inst.kind);
+            let peak = (0..4800)
+                .map(|_| voice.render_at(&song.instruments, 120.).abs())
+                .fold(0., f32::max);
+            assert!(peak > 0.05, "{:?}", inst.kind);
+            println!("{:?} transition {:.5} -> {:.5}", inst.kind, previous, first);
+        }
+    }
+
+    #[test]
+    fn video_replacement_retrigger_and_off_have_no_abrupt_edges() {
+        let mut song = Song::blank();
+        song.instruments[0] = clip(Kind::Video);
+        song.instruments[0].sample.as_mut().unwrap().pcm = (0..19200)
+            .map(|i| if i < 2400 { 0.85 } else { -0.85 })
+            .collect();
+        let mut voice = Voice::new(48000);
+        let hit = Cell {
+            note: Some(60),
+            volume: 127,
+            ..Default::default()
+        };
+        let render = |v: &mut Voice| v.render_at(&song.instruments, 120.);
+        for action in 0..4 {
+            match action {
+                0 | 1 => voice.start(hit, &song.instruments[0]),
+                2 => voice.retrigger(&song.instruments, 256),
+                _ => voice.off(),
+            }
+            let mut last = if action == 0 { 0. } else { -0.85 };
+            for _ in 0..=96 {
+                let x = render(&mut voice);
+                assert!((x - last).abs() < 0.028);
+                last = x;
+            }
+            if action == 3 {
+                assert_eq!(last, 0.);
+                break;
+            }
+            assert_eq!(last, 0.85);
+            for _ in 97..3000 {
+                render(&mut voice);
+            }
         }
     }
 

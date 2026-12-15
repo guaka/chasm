@@ -312,8 +312,13 @@ pub struct EditorState {
 }
 #[derive(Serialize, Deserialize)]
 struct Session {
+    #[serde(deserialize_with = "restore_song")]
     song: Song,
     editor: EditorState,
+}
+
+fn restore_song<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Song, D::Error> {
+    Song::from_value(serde_json::Value::deserialize(d)?).map_err(serde::de::Error::custom)
 }
 
 pub fn session_path() -> Result<PathBuf> {
