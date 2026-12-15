@@ -99,12 +99,18 @@ fn move_layer(layer: &mut VideoLayer, delta: Vec2, canvas: Rect) {
 }
 
 impl Stage {
-    pub(super) fn paint(&mut self, ui: &Ui, player: &audio::Player, song: &Song, rect: Rect) {
-        if player.position().is_some() || player.video_frame().is_some() {
+    pub(super) fn paint(
+        &mut self,
+        ui: &Ui,
+        player: &dyn audio::SceneSignal,
+        song: &Song,
+        rect: Rect,
+    ) {
+        if player.playing() || player.audition_video_position().is_some() {
             ui.ctx().request_repaint();
         }
         let beats = player.visual_beats();
-        let pulse = if player.position().is_some() {
+        let pulse = if player.playing() {
             (1. - beats.fract()).powi(4)
         } else {
             0.

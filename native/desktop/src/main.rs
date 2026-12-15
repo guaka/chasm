@@ -9,6 +9,7 @@ mod editor;
 mod envelope;
 mod glitch;
 mod mixer;
+mod movie;
 mod order;
 mod panels;
 mod samples;
@@ -114,6 +115,7 @@ struct App {
     visuals: visuals::Stage,
     deck: video::Deck,
     show_instruments: bool,
+    movie: Option<std::sync::Arc<movie::Progress>>,
     job: Option<mpsc::Receiver<anyhow::Result<Completed>>>,
     path: Option<PathBuf>,
     revision: u64,
@@ -171,6 +173,7 @@ impl App {
             visuals: Default::default(),
             deck: Default::default(),
             show_instruments: false,
+            movie: None,
             job: None,
             path: None,
             revision: 0,
@@ -246,6 +249,7 @@ impl App {
             Ok(r) => r,
         };
         self.job = None;
+        self.movie = None;
         match result {
             Err(e) => self.status = format!("{e:#}"),
             Ok(Completed::Loaded(song, path, revision)) => {
@@ -373,6 +377,29 @@ impl App {
                     });
                 }
             }
+            "MP4" => {
+                let stem = self
+                    .path
+                    .as_deref()
+                    .and_then(Path::file_stem)
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("mix");
+                let mut dialog = dialog
+                    .add_filter("MP4", &["mp4"])
+                    .set_file_name(format!("{stem}.mp4"));
+                if let Some(directory) = save_defaults(self.path.as_deref()).0 {
+                    dialog = dialog.set_directory(directory);
+                }
+                if let Some(path) = dialog.save_file() {
+                    let song = self.song.clone();
+                    let progress = std::sync::Arc::new(movie::Progress::default());
+                    self.movie = Some(progress.clone());
+                    self.job("Rendering MP4", move || {
+                        movie::export(&song, &path, &progress)?;
+                        Ok(Completed::Exported(path))
+                    });
+                }
+            }
             "WAV" => {
                 if let Some(path) = dialog
                     .add_filter("WAV", &["wav"])
@@ -434,7 +461,7 @@ impl App {
                 self.change();
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                for action in ["WAV", "Save", "Open", "New"] {
+                for action in ["MP4", "WAV", "Save", "Open", "New"] {
                     if ui.button(action).clicked() {
                         self.file(action);
                     }
@@ -673,6 +700,9 @@ impl App {
                 ui.horizontal(|ui| {
                     if self.job.is_some() {
                         ui.spinner();
+                        if let Some(movie) = &self.movie {
+                            movie.ui(ui);
+                        }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         label(

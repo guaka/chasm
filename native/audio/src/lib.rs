@@ -1,6 +1,8 @@
 //! CPAL playback and offline mixdown use the same sample-by-sample DSP graph.
 mod master;
 mod mixer;
+mod movie;
+pub use movie::{FPS, SceneSignal};
 mod voice;
 use anyhow::{Context, Result, ensure};
 use cpal::{
@@ -600,8 +602,27 @@ impl Player {
 
 /// Render one traversal of the order list plus a two-second release/FX tail.
 pub fn export(song: &Song, path: &Path) -> Result<()> {
+    render(song, path, false, |_, _| Ok(()))
+}
+
+/// Drive a video encoder and WAV writer from a single traversal. This never
+/// opens an audio device or sends events to external MIDI hardware.
+pub fn export_frames(
+    song: &Song,
+    path: &Path,
+    frame: impl FnMut(u64, &dyn SceneSignal) -> Result<()>,
+) -> Result<()> {
+    render(song, path, true, frame)
+}
+
+fn render(
+    song: &Song,
+    path: &Path,
+    video: bool,
+    mut emit: impl FnMut(u64, &dyn SceneSignal) -> Result<()>,
+) -> Result<()> {
+    use movie::RATE;
     song.validate()?;
-    const RATE: u32 = 48000;
     let frames = song
         .order
         .iter()
@@ -627,6 +648,7 @@ pub fn export(song: &Song, path: &Path) -> Result<()> {
     let mut transport = Transport::new(None);
     let mut mixer = Mixer::new(song, RATE);
     let mut tail = None;
+    let mut scene = video.then(|| movie::Frame::new(song));
     loop {
         if let Some(left) = tail {
             if left == 0 {
@@ -641,7 +663,17 @@ pub fn export(song: &Song, path: &Path) -> Result<()> {
                 mixer.tick(song, tick);
             }
         }
-        for x in mixer.render(song) {
+        let stereo = mixer.render(song);
+        if let Some(frame) = &mut scene {
+            if frame.capture(song, &mut mixer, tail.is_none()) {
+                emit(frame.sample / u64::from(RATE / FPS), frame)?;
+            }
+            if tail.is_none() {
+                frame.beats += transport.tempo(song) / (60. * f64::from(RATE));
+            }
+            frame.sample += 1;
+        }
+        for x in stereo {
             ensure!(x.is_finite() && x.abs() < 1., "Invalid audio sample");
             wav.write_sample((x * 32767.).round() as i16)?;
         }
@@ -844,6 +876,35 @@ mod tests {
                 "frame {frame}"
             );
         }
+    }
+
+    #[test]
+    fn movie_clock_tracks_video_and_matches_wav() -> Result<()> {
+        let mut song = Song::blank();
+        song.patterns[0].resize(1, 0, 0);
+        song.instruments[0] = clip(Kind::Video);
+        song.add_video_layer(0);
+        song.patterns[0].rows[0][0].note = Some(60);
+        let wav = std::env::temp_dir().join(format!("chasm-scene-{}.wav", std::process::id()));
+        let mix = wav.with_extension("mix.wav");
+        export(&song, &wav)?;
+        let mut count = 0;
+        export_frames(&song, &mix, |index, signal| {
+            assert_eq!(index, count);
+            if index == 1 {
+                assert!((signal.visual_beats() - 125. / 1800.).abs() < 0.00001);
+                assert_eq!(signal.track_video_position(0).unwrap().0, 0);
+                assert!(signal.track_meter(0) > 0.);
+            }
+            assert_eq!(signal.playing(), index < 4);
+            count += 1;
+            Ok(())
+        })?;
+        assert_eq!(count, 64);
+        assert!(std::fs::read(&wav)? == std::fs::read(&mix)?);
+        std::fs::remove_file(wav)?;
+        std::fs::remove_file(mix)?;
+        Ok(())
     }
 
     fn clip(kind: Kind) -> Instrument {

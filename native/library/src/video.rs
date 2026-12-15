@@ -376,7 +376,7 @@ pub fn preview(clip: &Clip) -> Result<Vec<u8>> {
     Ok(load_clip(clip)?.0.pixels.to_vec())
 }
 
-fn ffmpeg() -> Command {
+pub fn ffmpeg() -> Command {
     let exe = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]
         .into_iter()
         .find(|p| Path::new(p).is_file())

@@ -595,8 +595,11 @@ dependencies = [
  "chasm-library",
  "chasm-midi",
  "eframe",
+ "egui-wgpu",
  "rfd",
  "tempfile",
+ "tokio",
+ "wgpu",
 ]
 
 [[package]]
@@ -4438,6 +4441,7 @@ dependencies = [
  "arrayvec",
  "ash",
  "bitflags 2.13.2",
+ "block",
  "bytemuck",
  "cfg_aliases",
  "core-graphics-types",

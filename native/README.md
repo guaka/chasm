@@ -28,6 +28,7 @@ The script generates the icon from `desktop/Chasm.png` and uses a local ad-hoc s
 5. For hardware, choose instrument 07, select a MIDI output and channel, and optionally set a program. **Test** auditions the instrument. Add notes on track 07. Clock goes to assigned outputs when enabled. The app can drive external devices even if the default audio output fails to open.
 6. **F3** opens the mixer. Click a track name or FX cell to edit its insert chain. Use the arrows to reorder up to four effects. Drag volume, pan or sends and double-click to reset. Track meters show post-fader internal audio. Send A feeds a tempo-synced delay and B feeds a room reverb.
 7. **F6** creates or duplicates patterns. Select a pattern and append it to the song, reorder positions with arrows or use Repeat. **WAV** renders one pass through the order and two seconds of release into a stereo 48 kHz, 16-bit file. Audio from external hardware is excluded.
+8. Arrange visible layers in **F7**, then choose **MP4** next to **WAV**. This exports the scene without controls at 1280 × 720, 30 fps (H.264), with the same order, internal mix and two-second tail as WAV (stereo AAC at 192 kb/s). Export uses a snapshot, so you can keep editing. The status bar shows rendered time and a Cancel button. You need a compatible GPU and FFmpeg with libx264 and AAC (`brew install ffmpeg` on macOS). Leave space alongside the destination for temporary audio and video files.
 
 ### Editor reference
 
