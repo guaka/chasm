@@ -46,6 +46,13 @@ const COL: f32 = 157.;
 const ROW: f32 = 21.;
 const POS: [f32; 6] = [0., 36., 65., 94., 123., 157.];
 #[derive(Default)]
+struct TransposeGesture {
+    last: f64,
+    remainder: f32,
+    revision: Option<u64>,
+}
+
+#[derive(Default)]
 pub struct Cursor {
     pub(super) row: usize,
     pub(super) ch: usize,
@@ -53,6 +60,7 @@ pub struct Cursor {
     anchor: Option<(usize, usize)>,
     digit: Option<u8>,
     scroll: bool,
+    transpose: TransposeGesture,
     pub held: Option<(Key, f64)>,
 }
 impl Cursor {
@@ -71,6 +79,7 @@ impl Cursor {
         } else {
             self.anchor.get_or_insert((self.row, self.ch));
         }
+        self.transpose = TransposeGesture::default();
         self.digit = None;
         self.scroll = true;
     }
@@ -180,6 +189,79 @@ impl App {
             }
         }
     }
+    // Consume the original wheel events before egui converts Cmd-scroll to zoom.
+    pub(super) fn transpose_scroll(&mut self, input: &mut RawInput) {
+        if self.cursor.anchor.is_none() {
+            return;
+        }
+        let mut steps = 0.;
+        input.events.retain(|event| {
+            let Event::MouseWheel {
+                unit,
+                delta,
+                modifiers,
+            } = event
+            else {
+                return true;
+            };
+            if !modifiers.command || delta.y == 0. {
+                return true;
+            }
+            steps += match unit {
+                MouseWheelUnit::Point => delta.y / 14.,
+                MouseWheelUnit::Line => delta.y,
+                MouseWheelUnit::Page => delta.y.signum(),
+            };
+            false
+        });
+        if steps == 0. {
+            return;
+        }
+        let now = input.time.unwrap_or_default();
+        let gesture = &mut self.cursor.transpose;
+        if now - gesture.last > 0.35 || gesture.revision.is_some_and(|r| r != self.revision) {
+            *gesture = TransposeGesture::default();
+        }
+        gesture.last = now;
+        if steps * gesture.remainder < 0. {
+            gesture.remainder = 0.;
+        }
+        gesture.remainder += steps;
+        let shift = gesture.remainder.trunc() as i16;
+        gesture.remainder = gesture.remainder.fract();
+        if shift == 0 {
+            return;
+        }
+
+        let (a, b, c, d) = self.cursor.bounds();
+        let pattern = &self.song.patterns[self.pattern];
+        // Limit the whole block together so chords keep their intervals.
+        let mut amount = shift;
+        let mut notes = Vec::new();
+        for r in a..=b {
+            for ch in c..=d {
+                if r < pattern.track_length(ch)
+                    && let Some(n @ 0..=127) = pattern.rows[r][ch].note
+                {
+                    notes.push((r, ch, n));
+                    amount = amount.clamp(-i16::from(n), 127 - i16::from(n));
+                }
+            }
+        }
+        if amount == 0 || notes.is_empty() {
+            return;
+        }
+        if self.cursor.transpose.revision.is_none() {
+            self.remember();
+        }
+        for (r, ch, n) in notes {
+            self.song.patterns[self.pattern].rows[r][ch].note = Some((i16::from(n) + amount) as u8);
+        }
+        self.cursor.held = None;
+        self.change();
+        self.cursor.transpose.revision = Some(self.revision);
+    }
+
     fn copy(&mut self) {
         let (a, b, c, d) = self.cursor.bounds();
         self.clip = self.song.patterns[self.pattern].rows[a..=b]
@@ -444,6 +526,20 @@ impl App {
                             .skip(1)
                             .position(|x| (point.x - origin.x) % COL < *x)
                             .unwrap_or(4);
+                        if response.drag_started()
+                            && let Some(start) = ui.input(|i| i.pointer.press_origin())
+                            && start.x >= origin.x
+                            && start.y >= head + 47.
+                        {
+                            let start_ch = ((start.x - origin.x) / COL) as usize;
+                            if start_ch < self.song.tracks.len() {
+                                let start_row = ((start.y - origin.y) / ROW) as usize;
+                                self.cursor.anchor = Some((
+                                    start_row.min(pattern.track_length(start_ch) - 1),
+                                    start_ch,
+                                ));
+                            }
+                        }
                         self.cursor
                             .select(response.dragged() || ui.input(|i| i.modifiers.shift));
                         self.cursor.scroll = false;
@@ -732,5 +828,56 @@ mod tests {
             assert_eq!((cell.fx, cell.value), (fx, value));
         }
         assert_eq!((app.cursor.row, app.cursor.field), (9, 3));
+    }
+
+    #[test]
+    #[ignore = "Opens the default audio device"]
+    fn transpose_selected_block() {
+        let ctx = Context::default();
+        let mut app = App::new(&ctx);
+        app.replace(Song::blank(), None);
+        let rows = &mut app.song.patterns[0].rows;
+        rows[0][0].note = Some(60);
+        rows[0][0].fx = RETRIG;
+        rows[0][1].note = Some(125);
+        rows[0][2].note = Some(40);
+        rows[1][0].note = Some(OFF);
+        let original = rows.clone();
+        let send = |app: &mut App, time: f64, unit, y, command| {
+            let mut input = RawInput {
+                time: Some(time),
+                events: vec![Event::MouseWheel {
+                    unit,
+                    delta: vec2(0., y),
+                    modifiers: Modifiers {
+                        command,
+                        ..Default::default()
+                    },
+                }],
+                ..Default::default()
+            };
+            eframe::App::raw_input_hook(app, &ctx, &mut input);
+            input.events.is_empty()
+        };
+        use MouseWheelUnit::*;
+        assert!(!send(&mut app, 0., Line, 1., true));
+        app.cursor.anchor = Some((1, 1));
+        assert!(!send(&mut app, 0., Line, 1., false));
+        assert!(send(&mut app, 0., Point, 7., true));
+        assert_eq!(app.song.patterns[0].rows, original);
+        assert!(send(&mut app, 0.1, Point, 7., true));
+        assert_eq!(app.song.patterns[0].rows[0][0].note, Some(61));
+        assert!(send(&mut app, 0.2, Line, 3., true));
+        let mut expected = original.clone();
+        expected[0][0].note = Some(62);
+        expected[0][1].note = Some(127);
+        assert_eq!(app.song.patterns[0].rows, expected);
+        assert_eq!(app.cursor.bounds(), (0, 1, 0, 1));
+        assert!(send(&mut app, 1., Line, -1., true));
+        assert_eq!(app.song.patterns[0].rows[0][0].note, Some(61));
+        app.undo();
+        assert_eq!(app.song.patterns[0].rows, expected);
+        app.undo();
+        assert_eq!(app.song.patterns[0].rows, original);
     }
 }

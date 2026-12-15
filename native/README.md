@@ -37,6 +37,7 @@ The script generates the icon from the repository favicon and uses a local ad-ho
 | Q 2 W 3 E R 5 T 6 Y 7 U | Next octave |
 | Arrows, Tab, Shift+Tab | Move by field or track |
 | Shift + arrows, Copy, Paste | Select and copy rectangular blocks within the tracker |
+| Cmd/Ctrl + scroll up/down | Transpose selected notes in semitones. Drag or Shift-select a block first. Undo restores the whole gesture. |
 | Cmd/Ctrl + C, X, V, Z | Copy, cut, paste, undo pattern edits |
 | Hold a note key | Repeat at the selected STEP after 320 ms, then every 75 ms. One undo restores the run. |
 | Period in the note column | Clear only the note and advance by STEP. Hold to clear successive notes. |

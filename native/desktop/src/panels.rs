@@ -380,6 +380,7 @@ pub fn help(ui: &mut Ui) {
  ("/   and   *","Lower and raise the octave"),
  ("Arrows / Tab / Shift+Tab","Move by field or track. Shift + arrows selects a rectangle."),
  ("Home / End / Page Up / Page Down","Pattern start / end / jump 16 rows"),
+ ("Cmd/Ctrl + scroll","Transpose selected notes up or down by semitones. Undo restores one gesture."),
  ("Cmd/Ctrl + C X V Z","Copy, cut, paste and undo tracker edits"),
  ("IN   VL   FX   VV","Enter two hex digits for instrument, velocity, effect and value"),
  ("Qxy","Retrigger every y ticks. Q72 halves volume every 2 ticks. Q00 recalls the last setting."),

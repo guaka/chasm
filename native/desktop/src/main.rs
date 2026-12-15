@@ -403,6 +403,12 @@ impl App {
     }
 }
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &Context, input: &mut RawInput) {
+        if self.view == View::Pattern && self.confirm.is_none() && !ctx.wants_keyboard_input() {
+            self.transpose_scroll(input);
+        }
+    }
+
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         if let Err(e) = self.flush_session() {
             eprintln!("Session save failed: {e:#}");
