@@ -44,6 +44,7 @@ fn main() -> eframe::Result {
                     .expect("embedded Chasm icon"),
             )
             .with_inner_size([1280., 800.])
+            .with_maximized(true)
             .with_min_inner_size([950., 630.]),
         ..Default::default()
     };
