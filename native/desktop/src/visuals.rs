@@ -1,4 +1,5 @@
 use super::*;
+mod mix;
 use std::f32::consts::TAU;
 
 const GRAPHICS: [LayerSource; 4] = [
@@ -118,9 +119,10 @@ impl Stage {
         let t = ui.input(|i| i.time) as f32;
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 6., Color32::from_rgb(6, 9, 20));
+        let solo = song.video_layers.iter().any(|l| l.solo);
         for layer in &song.video_layers {
             let track = layer.track;
-            if layer.opacity <= 0. || !song.audible(track) {
+            if !mix::visible(song, layer, solo) {
                 continue;
             }
             let camera = space::Camera {
@@ -192,7 +194,7 @@ impl Stage {
 
 fn source_name(source: LayerSource, song: &Song) -> String {
     match source {
-        LayerSource::Instrument => "Instrument video".into(),
+        LayerSource::Instrument => "Track clip".into(),
         LayerSource::Clip(id) => format!(
             "{id:02X}  {}",
             song.instruments[id]
@@ -242,8 +244,8 @@ impl App {
         let selected = self
             .visuals
             .selected
-            .filter(|id| self.song.video_layers.iter().any(|l| l.track == *id))
-            .or_else(|| self.song.video_layers.last().map(|l| l.track));
+            .or_else(|| self.song.video_layers.last().map(|l| l.track))
+            .filter(|id| self.song.video_layers.iter().any(|l| l.track == *id));
         if let Some(track) = selected {
             if hit.drag_started() {
                 self.remember();
@@ -288,208 +290,6 @@ impl App {
         }
     }
 
-    pub(super) fn stage(&mut self, ui: &mut Ui) {
-        ui.ctx().request_repaint_after(Duration::from_millis(16));
-        ui.horizontal(|ui| {
-            if ui
-                .button(if self.visuals.hide_layers {
-                    "Show layers"
-                } else {
-                    "Hide controls"
-                })
-                .clicked()
-            {
-                self.visuals.hide_layers = !self.visuals.hide_layers;
-            }
-            if ui
-                .button("Fullscreen")
-                .on_hover_text("Double-click the scene · Esc to exit")
-                .clicked()
-            {
-                self.enter_presentation(ui.ctx(), View::Visuals);
-            }
-            if !self.visuals.hide_layers {
-                ui.separator();
-                let mut depth = self.song.scene_depth;
-                let slider = ui.add(Slider::new(&mut depth, 0.0..=1.0).text("3D depth"));
-                if slider.drag_started() || (slider.changed() && !slider.dragged()) {
-                    self.remember();
-                }
-                if slider.changed() {
-                    self.song.scene_depth = depth;
-                    self.dirty = true;
-                    self.revision += 1;
-                }
-            }
-        });
-        let h = ui.available_height();
-        let w = ui.available_width() - if self.visuals.hide_layers { 0. } else { 291. };
-        ui.horizontal_top(|ui| {
-            let rect = Rect::from_min_size(ui.next_widget_position(), vec2(w, h));
-            self.stage_canvas(ui, rect, false);
-            if !self.visuals.hide_layers {
-                ui.vertical(|ui| {
-                    panel().show(ui, |ui| {
-                        ui.set_width(253.);
-                        ui.set_min_height(h - 26.);
-                        self.layers(ui);
-                    });
-                });
-            }
-        });
-    }
-
-    fn layers(&mut self, ui: &mut Ui) {
-        let mut add = None;
-        ui.horizontal(|ui| {
-            ui.heading("Layers");
-            ui.menu_button("+ Track", |ui| {
-                for (id, track) in self.song.tracks.iter().enumerate() {
-                    let used = self.song.video_layers.iter().any(|l| l.track == id);
-                    if ui
-                        .add_enabled(!used, Button::new(format!("{id:02X}  {}", track.name)))
-                        .clicked()
-                    {
-                        add = Some(id);
-                        ui.close_menu();
-                    }
-                }
-            });
-        });
-        if let Some(id) = add {
-            self.remember();
-            self.song.add_video_layer(id);
-            self.visuals.selected = Some(id);
-            self.change();
-        }
-        if self.song.video_layers.is_empty() {
-            label(
-                ui,
-                "Add a track for audio graphics or a Video track for clips.",
-            );
-            return;
-        }
-        let mut selected = self
-            .visuals
-            .selected
-            .unwrap_or(self.song.video_layers.last().unwrap().track);
-        let mut change = None;
-        label(ui, "TOP LAYER FIRST");
-        ScrollArea::vertical()
-            .id_salt("layers")
-            .max_height((ui.available_height() - 274.).max(95.))
-            .show(ui, |ui| {
-                let n = self.song.video_layers.len();
-                for (index, layer) in self.song.video_layers.iter().enumerate().rev() {
-                    let id = layer.track;
-                    ui.push_id(id, |ui| {
-                        ui.horizontal(|ui| {
-                            let name = format!("{id:02X}  {}", self.song.tracks[id].name);
-                            if ui
-                                .add_sized(
-                                    [139., 23.],
-                                    Button::new(name).selected(selected == id).truncate(),
-                                )
-                                .clicked()
-                            {
-                                selected = id;
-                            }
-                            for (button, delta, enabled) in [
-                                ("↑", 1, index + 1 < n),
-                                ("↓", -1, index > 0),
-                                ("×", 0, true),
-                            ] {
-                                if ui.add_enabled(enabled, Button::new(button)).clicked() {
-                                    change = Some((index, delta));
-                                }
-                            }
-                        })
-                    });
-                }
-            });
-        if let Some((index, delta)) = change {
-            self.remember();
-            if delta == 0 {
-                self.song.video_layers.remove(index);
-                self.song.video_layers_cleared = self.song.video_layers.is_empty();
-            } else {
-                self.song
-                    .video_layers
-                    .swap(index, index.saturating_add_signed(delta));
-            }
-            self.change();
-        }
-        let Some(index) = self
-            .song
-            .video_layers
-            .iter()
-            .position(|l| l.track == selected)
-            .or_else(|| self.song.video_layers.len().checked_sub(1))
-        else {
-            return;
-        };
-        let mut layer = self.song.video_layers[index].clone();
-        self.visuals.selected = Some(layer.track);
-        ui.separator();
-        label(ui, format!("TRACK {:02X}  /  SOURCE", layer.track));
-        let old = layer.source;
-        let video = !GRAPHICS.contains(&old);
-        if video {
-            ComboBox::from_id_salt("layer source")
-                .width(231.)
-                .selected_text(source_name(old, &self.song))
-                .show_ui(ui, |ui| {
-                    for source in std::iter::once(LayerSource::Instrument).chain(
-                        self.song
-                            .instruments
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, i)| i.kind == Kind::Video && i.video.is_some())
-                            .map(|(id, _)| LayerSource::Clip(id)),
-                    ) {
-                        ui.selectable_value(
-                            &mut layer.source,
-                            source,
-                            source_name(source, &self.song),
-                        );
-                    }
-                });
-        } else {
-            label(
-                ui,
-                format!("{} · Edit in track settings", source_name(old, &self.song)),
-            );
-        }
-        let mut edit = layer.source != old;
-        ui.spacing_mut().slider_width = 104.;
-        edit |= ui
-            .add(Slider::new(&mut layer.opacity, 0.0..=1.).text("Opacity"))
-            .changed();
-        edit |= ui
-            .add(Slider::new(&mut layer.scale, 0.1..=2.).text("Size"))
-            .changed();
-        ui.horizontal(|ui| {
-            if ui.small_button("Center").clicked() {
-                layer.center = [0.5; 2];
-                edit = true;
-            }
-            if video && ui.small_button("Choose clip  F9").clicked() {
-                self.browser_target = Some(layer.track);
-                self.view = View::Video;
-            }
-        });
-        label(
-            ui,
-            "Drag in the scene or corner preview to move this track.",
-        );
-        if edit {
-            if old != layer.source {
-                self.remember();
-            }
-            self.song.video_layers[index] = layer;
-            self.change();
-        }
-    }
     // Reserve a separate rectangle so controls scroll above or beside the preview.
     pub(super) fn with_preview(
         &mut self,

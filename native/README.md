@@ -90,7 +90,7 @@ In **F3** select a track and scroll the right rack to **Shared Sends**. Set dela
 
 ### Visuals and video instruments
 
-Press **F7** or start with `cargo run --release -p chasm-desktop -- --visuals`. Horizon draws a moving landscape, Orbit wraps the waveform into rings and Scope plots the live signal. These work offline. Click the live preview in the bottom-right corner to expand it.
+Press **F7** or start with `cargo run --release -p chasm-desktop -- --visuals`. Horizon draws a moving landscape, Orbit wraps the waveform into rings and Scope plots the live signal. These work offline. Click the corner preview to open the visual mixer. Use **Large preview** to expand the scene.
 
 In the **F2** pattern sidebar or **F3** mixer track settings, choose **Horizon**, **Orbit** or **Scope** under **Track / Visuals**. This adds the layer automatically. **Off** removes it. Use **F7** to arrange layers. Each uses only that track’s signal. Video layers play their instrument clip or another Video instrument’s picture. Older audio attachments stay stored but no longer trigger video loops.
 
@@ -98,7 +98,9 @@ Double-click the corner preview or F7 canvas to show just the visual mix in full
 
 Use **F7 → 3D depth** to adjust curved video screens and perspective in Horizon, Orbit and Scope. Zero restores the flat view. This setting is saved with the song. F9 shows the original video.
 
-Drag in the bottom-right preview or the large scene to position the selected layer. A click on the small preview still opens F7. Use the layer arrows to reorder, adjust Size and Opacity, or click Center to reset the position. Projects and autosave remember the mix.
+**F7** has one row per track. Click **+** to enable its visual layer or choose a source directly. Drag opacity, size, X or Y across enabled tracks to adjust several at once. Double-click a fader to reset it. **M** and **S** mute and solo the picture independently of the audio controls. Tracks silenced in F3 stay hidden. **Off** removes a layer.
+
+Select a track name for settings and layer order. Drag the corner preview to position the selected layer or click **Center** to reset its position. The arrows move it forward and backward. Projects, autosave and MP4 export use the same visual mix.
 
 **F9** opens the separate video player. Search [Wikimedia Commons](https://commons.wikimedia.org/) or open a local clip. Each search page shows CC0, CC BY and CC BY-SA matches sorted by duration. Import uses FFmpeg (`brew install ffmpeg` on macOS) and takes up to the first six seconds at 512×288 and 20 fps. Click a title, then Preview. Copy credit includes source and license links. Check the original file page for reuse terms.
 

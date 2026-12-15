@@ -881,9 +881,9 @@ mod tests {
         click(&mut app, center);
         assert!(app.presentation.is_none() && app.view == View::Pattern);
         app.view = View::Visuals;
-        draw(&ctx, &mut app, vec![Event::PointerMoved(center)]);
-        click(&mut app, pos2(320., 290.));
-        click(&mut app, pos2(320., 290.));
+        draw(&ctx, &mut app, vec![Event::PointerMoved(corner)]);
+        click(&mut app, corner);
+        click(&mut app, corner);
         assert!(app.presentation.is_some());
         draw(&ctx, &mut app, vec![key(Key::Escape)]);
         assert!(app.presentation.is_none() && app.view == View::Visuals);
