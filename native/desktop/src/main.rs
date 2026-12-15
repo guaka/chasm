@@ -65,7 +65,7 @@ enum View {
 }
 
 enum Completed {
-    Loaded(Song, PathBuf, u64),
+    Loaded(Box<Song>, PathBuf, u64),
     Saved(PathBuf, u64),
     Exported(PathBuf),
     Found(Vec<library::Item>),
@@ -222,7 +222,7 @@ impl App {
             Err(e) => self.status = format!("{e:#}"),
             Ok(Completed::Loaded(song, path, revision)) => {
                 if self.revision == revision {
-                    self.replace(song, Some(path));
+                    self.replace(*song, Some(path));
                 } else {
                     self.status =
                         "Open cancelled because you edited the project during loading".into();
@@ -257,6 +257,7 @@ impl App {
             |p| format!("Opened {}", p.display()),
         );
         self.deck = Default::default();
+        self.visuals = Default::default();
         self.song = song;
         self.mixer_track = 0;
         self.revision += 1;
@@ -290,7 +291,11 @@ impl App {
                 if let Some(path) = dialog.add_filter("Chasm", &["json"]).pick_file() {
                     let revision = self.revision;
                     self.job("Opening project", move || {
-                        Ok(Completed::Loaded(library::load(&path)?, path, revision))
+                        Ok(Completed::Loaded(
+                            Box::new(library::load(&path)?),
+                            path,
+                            revision,
+                        ))
                     });
                 }
             }
@@ -513,6 +518,7 @@ impl App {
             self.keys(ctx);
         }
         let previous_pattern = self.pattern;
+        let previous_track = self.cursor.ch;
         TopBottomPanel::top("transport")
             .exact_height(88.)
             .frame(panel())
@@ -566,13 +572,23 @@ impl App {
                 View::Mixer => self.mixer(ui),
                 View::Samples => self.samples(ui),
                 View::Order => self.with_preview(ui, true, |app, ui| app.order(ui)),
-                View::Visuals => self.visuals.draw(ui, &self.player),
+                View::Visuals => self.stage(ui),
                 View::Video => self.video_panel(ui),
                 View::Help => self.with_preview(ui, true, |_, ui| panels::help(ui)),
             });
         if self.pattern != previous_pattern && !self.follow && self.player.position().is_some() {
             self.player.queue_pattern(self.pattern);
             self.queued_pattern = Some(self.pattern);
+        }
+        if self.view == View::Pattern
+            && self.cursor.ch != previous_track
+            && self
+                .song
+                .video_layers
+                .iter()
+                .any(|l| l.track == self.cursor.ch)
+        {
+            self.visuals.selected = Some(self.cursor.ch);
         }
         // The tracker uses Tab to change tracks. egui also tries to focus a toolbar button.
         self.autosave();
@@ -638,6 +654,36 @@ mod tests {
                 view as usize
             );
         }
+    }
+
+    #[test]
+    #[ignore = "Opens the default audio device"]
+    fn drag_preview_moves_only_selected_layer() {
+        let ctx = Context::default();
+        let mut app = App::new(&ctx);
+        app.song.add_video_layer(1);
+        app.song.add_video_layer(2);
+        app.visuals.selected = Some(1);
+        let start = pos2(975., 560.);
+        let end = pos2(1015., 540.);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        draw(&ctx, &mut app, vec![Event::PointerMoved(start)]);
+        draw(&ctx, &mut app, vec![button(start, true)]);
+        draw(&ctx, &mut app, vec![Event::PointerMoved(end)]);
+        draw(&ctx, &mut app, vec![button(end, false)]);
+        assert!(app.view == View::Pattern);
+        let [x, y] = app.song.video_layers[0].center;
+        assert!(x > 0.5 && y < 0.5);
+        assert_eq!(app.song.video_layers[1].center, [0.5; 2]);
+        app.undo();
+        assert_eq!(app.song.video_layers[0].center, [0.5; 2]);
+        app.view = View::Visuals;
+        draw(&ctx, &mut app, vec![]);
     }
 
     #[test]

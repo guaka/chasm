@@ -35,10 +35,13 @@ enum Command {
 struct Metrics {
     scope: [[AtomicU32; 16]; 16],
     scope_end: AtomicUsize,
+    track_scope: [[[AtomicU32; 16]; 16]; engine::MAX_TRACKS],
     beats: AtomicU32,
     position: AtomicUsize,
     order: AtomicUsize,
     video: AtomicUsize,
+    audition_video: AtomicUsize,
+    track_video: [AtomicUsize; engine::MAX_TRACKS],
     preview: AtomicUsize,
     rows: [AtomicUsize; engine::MAX_TRACKS],
     peak: AtomicU32,
@@ -261,6 +264,15 @@ impl Runtime {
             let [l, r] = mix.map(|v| (v + monitor).clamp(-0.99, 0.99));
             if self.samples.is_multiple_of(4) {
                 let i = self.samples / 4 % 256;
+                for layer in &self.song.video_layers {
+                    let x = if self.transport.is_some() || self.tail_frames > 0 {
+                        self.mixer.signal[layer.track]
+                    } else {
+                        0.
+                    };
+                    self.metrics.track_scope[layer.track][i / 16][i % 16]
+                        .store(x.to_bits(), Relaxed);
+                }
                 self.metrics.scope[i / 16][i % 16].store(((l + r) * 0.5).to_bits(), Relaxed);
             }
             self.samples = self.samples.wrapping_add(1);
@@ -275,7 +287,17 @@ impl Runtime {
         }
         // A single atomic publishes the frame and its instrument together.
         // Valid projects have at most 256 instruments. Zero means no picture.
-        let video = self.mixer.video_frame(&self.audition);
+        self.metrics.audition_video.store(
+            self.audition
+                .video_frame()
+                .map_or(0, |(_, id, frame)| 1 + (frame << 8) + id),
+            Relaxed,
+        );
+        let mut tracks = [0; engine::MAX_TRACKS];
+        let video = self.mixer.video_frame(&self.audition, &mut tracks);
+        for (dest, frame) in self.metrics.track_video.iter().zip(tracks) {
+            dest.store(frame, Relaxed);
+        }
         self.metrics.video.store(
             video.map_or(0, |(id, frame)| 1 + (frame << 8) + id),
             Relaxed,
@@ -339,6 +361,10 @@ impl Runtime {
                 self.render_block(&mut [0f32; 96], 1);
             } else {
                 self.metrics.video.store(0, Relaxed);
+                self.metrics.audition_video.store(0, Relaxed);
+                for track in &self.metrics.track_video {
+                    track.store(0, Relaxed);
+                }
                 self.metrics.preview.store(0, Relaxed);
                 self.metrics
                     .beats
@@ -479,6 +505,21 @@ impl Player {
             .checked_sub(1)
             .map(|p| (p & 255, p >> 8))
     }
+    pub fn audition_video(&self) -> Option<(usize, usize)> {
+        self.metrics
+            .audition_video
+            .load(Relaxed)
+            .checked_sub(1)
+            .map(|p| (p & 255, p >> 8))
+    }
+    pub fn track_video(&self, track: usize) -> Option<(usize, usize)> {
+        self.metrics
+            .track_video
+            .get(track)?
+            .load(Relaxed)
+            .checked_sub(1)
+            .map(|p| (p & 255, p >> 8))
+    }
     /// Source PCM cursor for a browser preview, absent once playback finishes.
     pub fn preview_position(&self) -> Option<usize> {
         self.metrics.preview.load(Relaxed).checked_sub(1)
@@ -499,6 +540,13 @@ impl Player {
     }
     pub fn reduction(&self) -> [f32; 4] {
         std::array::from_fn(|i| f32::from_bits(self.metrics.reduction[i].load(Relaxed)))
+    }
+    pub fn visual_track(&self, track: usize) -> [f32; 256] {
+        let start = self.metrics.scope_end.load(Relaxed);
+        std::array::from_fn(|offset| {
+            let i = (start + offset) % 256;
+            f32::from_bits(self.metrics.track_scope[track][i / 16][i % 16].load(Relaxed))
+        })
     }
     pub fn visual_signal(&self) -> ([f32; 256], f32) {
         let start = self.metrics.scope_end.load(Relaxed);
@@ -830,11 +878,36 @@ mod tests {
         assert_eq!(player.video_frame(), Some((0, 0)));
         rt.fill(&mut out[6000..15600], 1, Duration::ZERO);
         assert_eq!(player.video_frame(), Some((1, 7)));
+        assert_eq!(player.track_video(0), Some((0, 1)));
+        assert_eq!(player.track_video(1), Some((1, 7)));
         rt.fill(&mut out[15600..96000], 1, Duration::ZERO);
         assert_eq!(player.video_frame(), Some((0, 7)));
+        assert_eq!(player.track_video(0), Some((0, 7)));
+        assert_eq!(player.track_video(1), None);
         assert!(out[50000..].iter().all(|&x| x == 0.));
         rt.fill(&mut out[..1], 1, Duration::ZERO);
         assert_eq!(player.video_frame(), None);
+    }
+
+    #[test]
+    fn separate_layer_clip_follows_track_and_keeps_original_audio() {
+        let mut song = Song::blank();
+        song.instruments[1] = clip(Kind::Video);
+        song.patterns[0].rows[0][0].note = Some(60);
+        let (mut reference, mut other) = Runtime::new(song.clone(), 48000);
+        song.add_video_layer(0);
+        song.video_layers[0].source = engine::LayerSource::Clip(1);
+        let (mut rt, mut player) = Runtime::new(song, 48000);
+        player.play(None);
+        other.play(None);
+        let mut actual = [0f32; 2500];
+        let mut expected = actual;
+        rt.fill(&mut actual, 1, Duration::ZERO);
+        reference.fill(&mut expected, 1, Duration::ZERO);
+        assert_eq!(player.track_video(0), Some((1, 1)));
+        assert_eq!(actual, expected);
+        assert!(player.visual_track(0).iter().any(|v| v.abs() > 0.));
+        assert!(player.visual_track(1).iter().all(|v| *v == 0.));
     }
 
     #[test]

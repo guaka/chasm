@@ -16,6 +16,13 @@ pub struct Deck {
     message: String,
     candidate: Option<Box<(Video, Sample)>>,
     audition: bool,
+    picture: Picture,
+}
+
+// Independent textures keep browser auditions from overwriting the playing
+// instrument's image when F9 and the miniature stage share a frame.
+#[derive(Default)]
+pub(super) struct Picture {
     texture: Option<TextureHandle>,
     current: Option<(String, usize)>,
 }
@@ -31,8 +38,7 @@ impl Default for Deck {
             message: "CC0, CC BY and CC BY-SA  ·  Up to 6s".into(),
             candidate: None,
             audition: false,
-            texture: None,
-            current: None,
+            picture: Picture::default(),
         }
     }
 }
@@ -211,6 +217,23 @@ impl Deck {
             return;
         }
         let frame = frame.min(count - 1);
+        self.picture.paint(&p, r, video, frame, blend);
+        p.rect_filled(
+            Rect::from_min_size(
+                r.left_bottom() - vec2(0., 2.),
+                vec2(r.width() * (frame + 1) as f32 / count as f32, 2.),
+            ),
+            0.,
+            AQUA,
+        );
+    }
+}
+
+impl Picture {
+    pub(super) fn paint(&mut self, p: &Painter, r: Rect, video: &Video, frame: usize, blend: f32) {
+        if blend <= 0. || frame >= video.pixels.len() / FRAME {
+            return;
+        }
         if self
             .current
             .as_ref()
@@ -223,10 +246,7 @@ impl Deck {
             if let Some(texture) = &mut self.texture {
                 texture.set(image, TextureOptions::LINEAR);
             } else {
-                self.texture = Some(
-                    ui.ctx()
-                        .load_texture("video", image, TextureOptions::LINEAR),
-                );
+                self.texture = Some(p.ctx().load_texture("video", image, TextureOptions::LINEAR));
             }
             self.current = Some((video.path.clone(), frame));
         }
@@ -239,14 +259,6 @@ impl Deck {
             ),
             Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
             Color32::from_white_alpha((blend * 255.) as u8),
-        );
-        p.rect_filled(
-            Rect::from_min_size(
-                r.left_bottom() - vec2(0., 2.),
-                vec2(r.width() * (frame + 1) as f32 / count as f32, 2.),
-            ),
-            0.,
-            AQUA,
         );
     }
 }
@@ -349,7 +361,7 @@ pub(super) fn controls(ui: &mut Ui, i: &mut Instrument, frame: Option<usize>) ->
         }
         edit |= ui
             .add(Slider::new(&mut i.video_blend, 0.0..=1.).text("Blend"))
-            .on_hover_text("Picture opacity in the video player")
+            .on_hover_text("Picture opacity in the player and behind the F7 graphics")
             .changed();
         edit |= ui
             .add(
@@ -428,6 +440,12 @@ impl App {
                     if let Some(sound)=load {
                         self.remember();
                         assign(&mut self.song.instruments[self.instrument],video,sample,sound);
+                        let track=self.instrument.min(self.song.tracks.len()-1);
+                        self.song.add_video_layer(track);
+                        if let Some(l)=self.song.video_layers.iter_mut().find(|l|l.track==track){
+                            l.source=if self.instrument==track {LayerSource::Instrument}else{LayerSource::Clip(self.instrument)};
+                        }
+                        self.visuals.selected=Some(track);
                         self.change();
                         self.status=format!("Attached clip to instrument {:02X}",self.instrument);
                     }

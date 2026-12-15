@@ -3,13 +3,32 @@ use std::f32::consts::TAU;
 
 #[derive(Default)]
 pub struct Stage {
-    scene: usize,
     energy: f32,
+    pictures: [video::Picture; MAX_TRACKS],
+    pub(super) selected: Option<usize>,
+    hide_layers: bool,
 }
+
+fn layer_rect(canvas: Rect, layer: &VideoLayer) -> Rect {
+    Rect::from_center_size(
+        canvas.lerp_inside(vec2(layer.center[0], layer.center[1])),
+        canvas.size() * layer.scale,
+    )
+}
+
+fn move_layer(layer: &mut VideoLayer, delta: Vec2, canvas: Rect) {
+    layer.center[0] = (layer.center[0] + delta.x / canvas.width()).clamp(0., 1.);
+    layer.center[1] = (layer.center[1] + delta.y / canvas.height()).clamp(0., 1.);
+}
+
 impl Stage {
-    fn paint(&mut self, ui: &Ui, player: &audio::Player, rect: Rect) {
+    fn paint(&mut self, ui: &Ui, player: &audio::Player, song: &Song, rect: Rect) {
         let (signal, beats) = player.visual_signal();
-        let playing = player.position().is_some();
+        let pulse = if player.position().is_some() {
+            (1. - beats.fract()).powi(4)
+        } else {
+            0.
+        };
         let t = ui.input(|i| i.time) as f32;
         let level = signal
             .iter()
@@ -18,27 +37,323 @@ impl Stage {
         self.energy = (self.energy * 0.92).max(level.sqrt());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 6., Color32::from_rgb(6, 9, 20));
-        let pulse = if playing {
-            (1. - beats.fract()).powi(4)
-        } else {
-            0.
-        };
-        scene(&painter, rect, self.scene, t, self.energy, pulse, &signal);
+        for layer in &song.video_layers {
+            let track = layer.track;
+            if layer.opacity <= 0. || !song.audible(track) {
+                continue;
+            }
+            let area = layer_rect(rect, layer);
+            match layer.source {
+                LayerSource::Instrument | LayerSource::Clip(_) => {
+                    let active = player.track_video(track).or_else(|| {
+                        let source = match layer.source {
+                            LayerSource::Clip(id) => id,
+                            _ => track,
+                        };
+                        player.audition_video().filter(|(id, _)| *id == source)
+                    });
+                    self.paint_clip(&painter, area, song, layer, active);
+                }
+                source => {
+                    let mode = match source {
+                        LayerSource::Horizon => 0,
+                        LayerSource::Orbit => 1,
+                        _ => 2,
+                    };
+                    let mut p = painter.with_clip_rect(area);
+                    p.multiply_opacity(layer.opacity);
+                    let wave = player.visual_track(track);
+                    let energy = player.track_meter(track).clamp(0., 1.).sqrt();
+                    scene(&p, area, mode, t, energy, pulse * energy, &wave);
+                }
+            }
+        }
+        if song.master_scene < 3 {
+            scene(
+                &painter,
+                rect,
+                song.master_scene,
+                t,
+                self.energy,
+                pulse,
+                &signal,
+            );
+        }
     }
 
-    pub fn draw(&mut self, ui: &mut Ui, player: &audio::Player) {
-        ui.ctx().request_repaint_after(Duration::from_millis(16));
-        ui.horizontal(|ui| {
-            for (i, name) in ["Horizon", "Orbit", "Scope"].into_iter().enumerate() {
-                ui.selectable_value(&mut self.scene, i, name);
-            }
-        });
-        let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
-        self.paint(ui, player, rect);
+    fn paint_clip(
+        &mut self,
+        painter: &Painter,
+        rect: Rect,
+        song: &Song,
+        layer: &VideoLayer,
+        active: Option<(usize, usize)>,
+    ) {
+        if let Some((id, frame)) = active
+            && let Some(i) = song.instruments.get(id)
+            && let Some(clip) = &i.video
+        {
+            self.pictures[layer.track].paint(
+                painter,
+                rect,
+                clip,
+                frame,
+                i.video_blend * layer.opacity,
+            );
+        }
+    }
+}
+
+fn source_name(source: LayerSource, song: &Song) -> String {
+    match source {
+        LayerSource::Instrument => "Instrument video".into(),
+        LayerSource::Clip(id) => format!(
+            "{id:02X}  {}",
+            song.instruments[id]
+                .video
+                .as_ref()
+                .map_or("No clip", |v| &v.title)
+        ),
+        LayerSource::Horizon => "Horizon".into(),
+        LayerSource::Orbit => "Orbit".into(),
+        LayerSource::Scope => "Scope".into(),
     }
 }
 
 impl App {
+    fn stage_canvas(&mut self, ui: &mut Ui, r: Rect, mini: bool) {
+        self.visuals.paint(ui, &self.player, &self.song, r);
+        let hit = ui.allocate_rect(r, Sense::click_and_drag());
+        let selected = self
+            .visuals
+            .selected
+            .filter(|id| self.song.video_layers.iter().any(|l| l.track == *id))
+            .or_else(|| self.song.video_layers.last().map(|l| l.track));
+        if let Some(track) = selected {
+            if hit.drag_started() {
+                self.remember();
+            }
+            let layer = self
+                .song
+                .video_layers
+                .iter_mut()
+                .find(|l| l.track == track)
+                .unwrap();
+            if hit.dragged() {
+                move_layer(layer, hit.drag_delta(), r);
+                self.dirty = true;
+                self.revision += 1;
+            }
+            if hit.hovered() || hit.dragged() {
+                let p = ui.painter_at(r);
+                p.rect_stroke(
+                    layer_rect(r, layer),
+                    3.,
+                    Stroke::new(1.0_f32, AQUA),
+                    StrokeKind::Inside,
+                );
+                p.text(
+                    r.min + vec2(6., 6.),
+                    Align2::LEFT_TOP,
+                    format!("MOVE  {track:02X}"),
+                    FontId::monospace(11.),
+                    LIME,
+                );
+                ui.ctx().set_cursor_icon(CursorIcon::Move);
+            }
+        }
+        if mini && hit.clicked() {
+            self.view = View::Visuals;
+        }
+        if mini {
+            hit.on_hover_text("Click for F7 · Drag the selected video layer");
+        }
+    }
+
+    pub(super) fn stage(&mut self, ui: &mut Ui) {
+        ui.ctx().request_repaint_after(Duration::from_millis(16));
+        ui.horizontal(|ui| {
+            label(ui, "MASTER");
+            for (i, name) in ["Horizon", "Orbit", "Scope", "Layers only"]
+                .into_iter()
+                .enumerate()
+            {
+                if ui
+                    .selectable_value(&mut self.song.master_scene, i, name)
+                    .changed()
+                {
+                    self.dirty = true;
+                    self.revision += 1;
+                }
+            }
+            ui.separator();
+            if ui
+                .button(if self.visuals.hide_layers {
+                    "Show layers"
+                } else {
+                    "Hide controls"
+                })
+                .clicked()
+            {
+                self.visuals.hide_layers = !self.visuals.hide_layers;
+            }
+        });
+        let h = ui.available_height();
+        let w = ui.available_width() - if self.visuals.hide_layers { 0. } else { 291. };
+        ui.horizontal_top(|ui| {
+            let rect = Rect::from_min_size(ui.next_widget_position(), vec2(w, h));
+            self.stage_canvas(ui, rect, false);
+            if !self.visuals.hide_layers {
+                ui.vertical(|ui| {
+                    panel().show(ui, |ui| {
+                        ui.set_width(253.);
+                        ui.set_min_height(h - 26.);
+                        self.layers(ui);
+                    });
+                });
+            }
+        });
+    }
+
+    fn layers(&mut self, ui: &mut Ui) {
+        let mut add = None;
+        ui.horizontal(|ui| {
+            ui.heading("Video layers");
+            ui.menu_button("+ Track", |ui| {
+                for (id, track) in self.song.tracks.iter().enumerate() {
+                    let used = self.song.video_layers.iter().any(|l| l.track == id);
+                    if ui
+                        .add_enabled(!used, Button::new(format!("{id:02X}  {}", track.name)))
+                        .clicked()
+                    {
+                        add = Some(id);
+                        ui.close_menu();
+                    }
+                }
+            });
+        });
+        if let Some(id) = add {
+            self.remember();
+            self.song.add_video_layer(id);
+            self.visuals.selected = Some(id);
+            self.change();
+        }
+        if self.song.video_layers.is_empty() {
+            label(
+                ui,
+                "Add a track to mix its clip or generate graphics from its audio.",
+            );
+            return;
+        }
+        let mut selected = self
+            .visuals
+            .selected
+            .unwrap_or(self.song.video_layers.last().unwrap().track);
+        let mut change = None;
+        label(ui, "TOP LAYER FIRST");
+        ScrollArea::vertical()
+            .id_salt("layers")
+            .max_height((ui.available_height() - 274.).max(95.))
+            .show(ui, |ui| {
+                let n = self.song.video_layers.len();
+                for (index, layer) in self.song.video_layers.iter().enumerate().rev() {
+                    let id = layer.track;
+                    ui.push_id(id, |ui| {
+                        ui.horizontal(|ui| {
+                            let name = format!("{id:02X}  {}", self.song.tracks[id].name);
+                            if ui
+                                .add_sized(
+                                    [139., 23.],
+                                    Button::new(name).selected(selected == id).truncate(),
+                                )
+                                .clicked()
+                            {
+                                selected = id;
+                            }
+                            for (button, delta, enabled) in [
+                                ("↑", 1, index + 1 < n),
+                                ("↓", -1, index > 0),
+                                ("×", 0, true),
+                            ] {
+                                if ui.add_enabled(enabled, Button::new(button)).clicked() {
+                                    change = Some((index, delta));
+                                }
+                            }
+                        })
+                    });
+                }
+            });
+        if let Some((index, delta)) = change {
+            self.remember();
+            if delta == 0 {
+                self.song.video_layers.remove(index);
+            } else {
+                self.song
+                    .video_layers
+                    .swap(index, index.saturating_add_signed(delta));
+            }
+            self.change();
+        }
+        let Some(index) = self
+            .song
+            .video_layers
+            .iter()
+            .position(|l| l.track == selected)
+            .or_else(|| self.song.video_layers.len().checked_sub(1))
+        else {
+            return;
+        };
+        let mut layer = self.song.video_layers[index].clone();
+        self.visuals.selected = Some(layer.track);
+        ui.separator();
+        label(ui, format!("TRACK {:02X}  /  SOURCE", layer.track));
+        let old = layer.source;
+        ComboBox::from_id_salt("layer source")
+            .width(231.)
+            .selected_text(source_name(old, &self.song))
+            .show_ui(ui, |ui| {
+                use LayerSource::*;
+                for source in [Instrument, Horizon, Orbit, Scope].into_iter().chain(
+                    self.song
+                        .instruments
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, i)| i.video.is_some())
+                        .map(|(id, _)| Clip(id)),
+                ) {
+                    ui.selectable_value(&mut layer.source, source, source_name(source, &self.song));
+                }
+            });
+        let mut edit = layer.source != old;
+        ui.spacing_mut().slider_width = 104.;
+        edit |= ui
+            .add(Slider::new(&mut layer.opacity, 0.0..=1.).text("Opacity"))
+            .changed();
+        edit |= ui
+            .add(Slider::new(&mut layer.scale, 0.1..=2.).text("Size"))
+            .changed();
+        ui.horizontal(|ui| {
+            if ui.small_button("Center").clicked() {
+                layer.center = [0.5; 2];
+                edit = true;
+            }
+            if ui.small_button("Choose clip  F9").clicked() {
+                self.instrument = layer.track;
+                self.view = View::Video;
+            }
+        });
+        label(
+            ui,
+            "Drag in the scene or corner preview to move this track.",
+        );
+        if edit {
+            if old != layer.source {
+                self.remember();
+            }
+            self.song.video_layers[index] = layer;
+            self.change();
+        }
+    }
     // Reserve a separate rectangle so controls scroll above or beside the preview.
     pub(super) fn with_preview(
         &mut self,
@@ -65,18 +380,7 @@ impl App {
         content(self, &mut child);
 
         ui.ctx().request_repaint_after(Duration::from_millis(33));
-        self.visuals.paint(ui, &self.player, preview);
-        let response = ui
-            .allocate_rect(preview, Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text("Open Visuals (F7)");
-        if response.hovered() {
-            ui.painter()
-                .rect_stroke(preview, 4., Stroke::new(1.0_f32, AQUA), StrokeKind::Inside);
-        }
-        if response.clicked() {
-            self.view = View::Visuals;
-        }
+        self.stage_canvas(ui, preview, true);
     }
 }
 
@@ -194,5 +498,54 @@ fn scene(p: &Painter, r: Rect, mode: usize, t: f32, energy: f32, pulse: f32, wav
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_playing_frames_are_composited_at_instrument_opacity() {
+        let ctx = Context::default();
+        let mut stage = Stage::default();
+        let mut song = Song::blank();
+        song.instruments[2].video = Some(Video {
+            pixels: vec![120; library::video::FRAME * 2].into(),
+            ..Default::default()
+        });
+        song.add_video_layer(2);
+        for (active, blend, visible) in [
+            (None, 1., false),
+            (Some((2, 0)), 0., false),
+            (Some((2, 1)), 0.5, true),
+            (Some((1, 0)), 1., false),
+            (None, 1., false),
+        ] {
+            song.instruments[2].video_blend = blend;
+            let output = ctx.run(RawInput::default(), |ctx| {
+                let p = ctx.layer_painter(LayerId::background());
+                for size in [vec2(252., 141.75), vec2(900., 600.)] {
+                    stage.paint_clip(
+                        &p,
+                        Rect::from_min_size(Pos2::ZERO, size),
+                        &song,
+                        &song.video_layers[0],
+                        active,
+                    );
+                }
+            });
+            let images = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Mesh(m) => Some(m),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(images.len(), if visible { 2 } else { 0 });
+            for image in images {
+                assert!(image.vertices.iter().all(|v| v.color.a() == 127));
+            }
+        }
     }
 }

@@ -38,8 +38,29 @@ impl Default for MasterFx {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+pub enum LayerSource {
+    Instrument,
+    Clip(usize),
+    Horizon,
+    Orbit,
+    Scope,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VideoLayer {
+    pub source: LayerSource,
+    pub track: usize,
+    pub opacity: f32,
+    pub center: [f32; 2],
+    pub scale: f32,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Song {
+    #[serde(default)]
+    pub video_layers: Vec<VideoLayer>,
+    #[serde(default)]
+    pub master_scene: usize,
     pub version: u32,
     pub bpm: f64,
     pub ticks: u8,
@@ -394,6 +415,27 @@ impl Instrument {
 }
 
 impl Song {
+    pub fn add_video_layer(&mut self, track: usize) {
+        if track < self.tracks.len() && !self.video_layers.iter().any(|l| l.track == track) {
+            let source = if self.instruments[track].video.is_some() {
+                LayerSource::Instrument
+            } else {
+                LayerSource::Orbit
+            };
+            self.video_layers.push(VideoLayer {
+                source,
+                track,
+                opacity: if self.video_layers.is_empty() {
+                    1.
+                } else {
+                    0.65
+                },
+                center: [0.5; 2],
+                scale: 1.,
+            });
+        }
+    }
+
     pub fn blank() -> Self {
         use Kind::*;
         let instruments: Vec<_> = [
@@ -420,6 +462,8 @@ impl Song {
             ticks: 6,
             master: 0.75,
             master_fx: MasterFx::default(),
+            video_layers: Vec::new(),
+            master_scene: 0,
             returns: TimeFx::default(),
             midi_clock: true,
             patterns: vec![Pattern::new(32, MAX_TRACKS)],
@@ -453,6 +497,22 @@ impl Song {
         let unit = |x: &f32| (0.0..=1.).contains(x);
         ensure!(unit(&self.master), "Invalid master level");
         ensure!(self.returns.valid(), "Invalid send settings");
+        ensure!(self.master_scene < 4, "Invalid master scene");
+        let mut used = [false; MAX_TRACKS];
+        for layer in &self.video_layers {
+            ensure!(
+                layer.track < self.tracks.len()
+                    && !used[layer.track]
+                    && unit(&layer.opacity)
+                    && layer.center.iter().all(unit)
+                    && (0.1..=2.).contains(&layer.scale),
+                "Invalid video layer"
+            );
+            if let LayerSource::Clip(id) = layer.source {
+                ensure!(id < self.instruments.len(), "Invalid video instrument");
+            }
+            used[layer.track] = true;
+        }
         let fx = self.master_fx;
         ensure!(
             (40.0..=500.).contains(&fx.low_hz)

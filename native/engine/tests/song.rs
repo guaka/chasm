@@ -282,3 +282,20 @@ fn queued_song_patterns_resolve_repeats_and_unlisted_one_shots() {
     assert_eq!(next(&mut clock), 1);
     assert_eq!(clock.order_position(), Some(3));
 }
+
+#[test]
+fn layers_keep_their_order_and_positions() {
+    let mut song = Song::blank();
+    song.add_video_layer(6);
+    song.add_video_layer(3);
+    song.add_video_layer(6);
+    song.video_layers[0].center = [0.1, 0.8];
+    song.video_layers[1].source = LayerSource::Clip(2);
+    let restored = Song::from_json(&serde_json::to_string(&song).unwrap()).unwrap();
+    assert_eq!(restored.video_layers.len(), 2);
+    assert_eq!(restored.video_layers[0].track, 6);
+    assert_eq!(restored.video_layers[0].center, [0.1, 0.8]);
+    assert_eq!(restored.video_layers[1].source, LayerSource::Clip(2));
+    song.video_layers[0].track = 3;
+    assert!(song.validate().is_err());
+}

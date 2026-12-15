@@ -9,7 +9,7 @@ const FRAME_BYTES: usize = 512 * 288 * 3;
 const FRAME_SAMPLES: usize = 48000 / 20;
 
 #[derive(Default)]
-struct VideoClock {
+pub(super) struct VideoClock {
     instrument: usize,
     age: u64,
     cursor: f64,
@@ -17,7 +17,22 @@ struct VideoClock {
 }
 
 impl VideoClock {
-    fn step(&mut self, bank: &[Instrument], note: f32, rate: f32, bpm: f64) -> Option<f32> {
+    pub(super) fn new(instrument: usize) -> Self {
+        Self {
+            instrument,
+            ..Default::default()
+        }
+    }
+    pub(super) fn packed(&self) -> usize {
+        1 + (self.frame << 8) + self.instrument
+    }
+    pub(super) fn step(
+        &mut self,
+        bank: &[Instrument],
+        note: f32,
+        rate: f32,
+        bpm: f64,
+    ) -> Option<f32> {
         let inst = bank.get(self.instrument)?;
         let frames = inst.video.as_ref()?.pixels.len() / FRAME_BYTES;
         let start = usize::from(inst.video_start) * FRAME_SAMPLES;

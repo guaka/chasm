@@ -87,11 +87,15 @@ In **F3** select a track and scroll the right rack to **Shared Sends**. Set dela
 
 Press **F7** or start with `cargo run --release -p chasm-desktop -- --visuals`. Horizon draws a moving landscape, Orbit wraps the waveform into rings and Scope plots the live signal. These work offline. Click the live preview in the bottom-right corner to expand it.
 
+In **F7 → + Track**, add each track separately. Select a layer and choose **Instrument video**, another loaded clip, or Horizon, Orbit or Scope driven by that track’s signal. Choosing another instrument’s picture leaves the track’s sound unchanged. Use **Layers only** to hide the master graphics.
+
+Drag in the bottom-right preview or the large scene to position the selected layer. A click on the small preview still opens F7. Use the layer arrows to reorder, adjust Size and Opacity, or click Center to reset the position. Projects and autosave remember the mix.
+
 **F9** opens the separate video player. Search [Wikimedia Commons](https://commons.wikimedia.org/) or open a local clip. Each search page shows CC0, CC BY and CC BY-SA matches sorted by duration. Import uses FFmpeg (`brew install ffmpeg` on macOS) and takes up to the first six seconds at 512×288 and 20 fps. Click a title, then Preview. Copy credit includes source and license links. Check the original file page for reuse terms.
 
 - **Load video + audio** switches the target instrument to Video. Notes trigger the clip and its mono soundtrack together. Silent clips stay silent. WAV includes the soundtrack.
 - **Attach picture only** preserves the current instrument’s sound, including hardware MIDI. Its notes trigger the picture. The latest active video trigger gets the player.
-- Edit the instrument’s frame In and Out points, Loop, Reverse, Pitch and Blend in F9 or the instrument panel. Blend controls picture opacity. C-4 at zero pitch plays at original speed in Free mode. Choose 2, 4, 8 or 16 beats to fit the trimmed clip to tempo. Changing pitch changes playback speed.
+- Edit the instrument’s frame In and Out points, Loop, Reverse, Pitch and Blend in F9 or the instrument panel. The active instrument clip appears behind the graphics in F7 and the corner preview. Blend controls picture opacity. At zero only the graphics remain. Unassigned browser previews stay in F9. C-4 at zero pitch plays at original speed in Free mode. Choose 2, 4, 8 or 16 beats to fit the trimmed clip to tempo. Changing pitch changes playback speed.
 
 ### Percussion tuning
 

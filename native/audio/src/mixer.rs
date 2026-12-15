@@ -1,4 +1,7 @@
-use crate::{master::Master, voice::Voice};
+use crate::{
+    master::Master,
+    voice::{VideoClock, Voice},
+};
 use engine::{Cell, FxKind, Kind, MAX_TRACKS, OFF, Song, TimeFx, Track};
 
 // An insert has a fixed memory budget. Taps older than 'valid' read as zero
@@ -89,6 +92,8 @@ impl Insert {
 struct Lane {
     // Preallocate off the audio thread, then visit only sounding slots.
     voices: [Voice; 4],
+    clip: Option<usize>,
+    override_clock: Option<(VideoClock, usize, f32)>,
     active: u8,
     inserts: [Insert; 4],
     automation: [Option<f32>; 6],
@@ -99,6 +104,8 @@ impl Lane {
         Self {
             voices: std::array::from_fn(|_| Voice::new(rate)),
             active: 0,
+            clip: None,
+            override_clock: None,
             inserts: std::array::from_fn(|_| Insert::new(rate)),
             automation: [None; 6],
         }
@@ -119,8 +126,20 @@ impl Lane {
         for (slot, note) in notes.enumerate() {
             let voice = &mut self.voices[slot];
             match note {
-                Some(OFF..) => voice.off(),
-                Some(_) => {
+                Some(OFF..) => {
+                    voice.off();
+                    if self
+                        .override_clock
+                        .as_ref()
+                        .is_some_and(|(_, key, _)| *key == slot)
+                    {
+                        self.override_clock = None;
+                    }
+                }
+                Some(pitch) => {
+                    if let Some(id) = self.clip {
+                        self.override_clock = Some((VideoClock::new(id), slot, pitch as f32));
+                    }
                     if let Some(inst) = song.instruments.get(cell.instrument)
                         && (inst.kind != Kind::Midi || inst.video.is_some())
                     {
@@ -138,6 +157,7 @@ impl Lane {
     }
 
     fn silence(&mut self) {
+        self.override_clock = None;
         self.active = 0;
         for voice in &mut self.voices {
             voice.silence();
@@ -145,12 +165,18 @@ impl Lane {
     }
 
     fn release(&mut self) {
+        self.override_clock = None;
         for voice in &mut self.voices {
             voice.off();
         }
     }
 
     fn retrigger(&mut self, song: &Song, volume: u16) {
+        if let Some((clock, _, _)) = &mut self.override_clock
+            && let Some(id) = self.clip
+        {
+            *clock = VideoClock::new(id);
+        }
         for voice in &mut self.voices {
             voice.retrigger(&song.instruments, volume);
         }
@@ -187,6 +213,7 @@ impl Lane {
 
 pub(crate) struct Mixer {
     pub peaks: [f32; MAX_TRACKS],
+    pub signal: [f32; MAX_TRACKS],
     lanes: Vec<Lane>,
     aux: [Insert; 2],
     audible: [bool; MAX_TRACKS],
@@ -200,6 +227,7 @@ impl Mixer {
     pub fn new(song: &Song, rate: u32) -> Self {
         let mut mixer = Self {
             peaks: [0.; MAX_TRACKS],
+            signal: [0.; MAX_TRACKS],
             lanes: (0..MAX_TRACKS).map(|_| Lane::new(rate)).collect(),
             aux: [Insert::new(rate), Insert::new(rate)],
             audible: [false; MAX_TRACKS],
@@ -247,11 +275,24 @@ impl Mixer {
             .ceil() as u32;
         let solo = song.tracks.iter().any(|t| t.solo);
         for (index, lane) in self.lanes.iter_mut().enumerate() {
+            let clip = song
+                .video_layers
+                .iter()
+                .find(|l| l.track == index)
+                .and_then(|l| match l.source {
+                    engine::LayerSource::Clip(id) => Some(id),
+                    _ => None,
+                });
+            if lane.clip != clip {
+                lane.override_clock = None;
+                lane.clip = clip;
+            }
             self.audible[index] = song
                 .tracks
                 .get(index)
                 .is_some_and(|t| !t.mute && (!solo || t.solo));
             if !self.audible[index] {
+                self.signal[index] = 0.;
                 lane.silence();
             }
         }
@@ -279,17 +320,33 @@ impl Mixer {
     }
 
     /// Called once per block. Later slots win simultaneous triggers.
-    pub fn video_frame(&self, audition: &Voice) -> Option<(usize, usize)> {
+    pub fn video_frame(
+        &self,
+        audition: &Voice,
+        tracks: &mut [usize; MAX_TRACKS],
+    ) -> Option<(usize, usize)> {
         let mut latest = audition.video_frame();
-        for lane in &self.lanes {
+        for (dest, lane) in tracks.iter_mut().zip(&self.lanes) {
+            if let Some((clock, _, _)) = &lane.override_clock {
+                *dest = clock.packed();
+            }
             if lane.active == 0 {
                 continue;
             }
+            let mut active = None;
             for voice in &lane.voices {
                 if let Some(candidate) = voice.video_frame()
-                    && latest.is_none_or(|current| candidate.0 <= current.0)
+                    && active.is_none_or(|current: (u64, usize, usize)| candidate.0 <= current.0)
                 {
-                    latest = Some(candidate);
+                    active = Some(candidate);
+                }
+            }
+            if let Some((age, id, frame)) = active {
+                if lane.clip.is_none() {
+                    *dest = 1 + (frame << 8) + id;
+                }
+                if latest.is_none_or(|current| age <= current.0) {
+                    latest = active;
                 }
             }
         }
@@ -301,7 +358,15 @@ impl Mixer {
         let mut sends = [0.; 2];
         for (i, (track, lane)) in song.tracks.iter().zip(&mut self.lanes).enumerate() {
             if self.audible[i] {
+                if let Some((clock, _, note)) = &mut lane.override_clock
+                    && clock
+                        .step(&song.instruments, *note, self.rate, song.bpm)
+                        .is_none()
+                {
+                    lane.override_clock = None;
+                }
                 let s = lane.render(track, song, &mut sends);
+                self.signal[i] = (s[0] + s[1]) * 0.5;
                 self.peaks[i] = self.peaks[i].max(s[0].abs()).max(s[1].abs());
                 stereo[0] += s[0];
                 stereo[1] += s[1];
