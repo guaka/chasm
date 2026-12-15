@@ -1,11 +1,13 @@
 //! Commons and Internet Archive search and audiovisual instruments. Once cached or saved,
 //! the fixed-size raw frames are playable offline without an FFmpeg installation.
 mod archive;
+mod sound;
 use super::{digest, put_asset, read, write_atomic};
 use crate::openverse::{download, request};
 use anyhow::{Context, Result, ensure};
 use engine::{Sample, Song, Video};
 use serde_json::Value;
+pub use sound::has_sound;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::{
@@ -308,14 +310,17 @@ pub fn load_clip(clip: &Clip) -> Result<(Video, Sample)> {
     load_in(&cache_dir()?, clip, || remote(clip))
 }
 
+fn media_url(clip: &Clip) -> Result<String> {
+    if clip.url.starts_with("https://archive.org/metadata/") {
+        archive::media_url(clip, &request(&clip.url, &[], 4 * 1024 * 1024)?)
+    } else {
+        Ok(clip.url.clone())
+    }
+}
+
 fn remote(clip: &Clip) -> Result<Decoded> {
     let mut file = tempfile::NamedTempFile::new()?;
-    let url = if clip.url.starts_with("https://archive.org/metadata/") {
-        archive::media_url(clip, &request(&clip.url, &[], 4 * 1024 * 1024)?)?
-    } else {
-        clip.url.clone()
-    };
-    file.write_all(&download(&url)?)?;
+    file.write_all(&download(&media_url(clip)?)?)?;
     decode(file.path())
 }
 
@@ -658,6 +663,7 @@ mod tests {
                 make.args(["-c:v", "ffv1"]).arg(&file).status()?.success(),
                 "Cannot make clip"
             );
+            assert_eq!(sound::probe(&file)?, audio_length != "0");
             let (video, audio) = local_in(tmp.path(), &file)?;
             assert_eq!(video.pixels.len(), FRAME * 5);
             assert_eq!(audio.rate, 48000);

@@ -6,6 +6,55 @@ enum ResultData {
     Loaded(Box<(Video, Sample)>),
 }
 
+#[derive(Default)]
+struct SoundFilter {
+    enabled: bool,
+    matches: Vec<bool>,
+    skipped: usize,
+    worker: Option<mpsc::Receiver<anyhow::Result<bool>>>,
+}
+
+impl SoundFilter {
+    fn reset(&mut self) {
+        self.worker = None;
+        self.matches.clear();
+        self.skipped = 0;
+    }
+
+    fn update(&mut self, clips: &[Clip]) {
+        if !self.enabled {
+            self.worker = None;
+            return;
+        }
+        if let Some(rx) = &self.worker {
+            for result in rx.try_iter() {
+                self.skipped += usize::from(result.is_err());
+                self.matches.push(result.unwrap_or(false));
+            }
+        }
+        if self.matches.len() == clips.len() {
+            self.worker = None;
+        } else if self.worker.is_none() {
+            let remaining = clips[self.matches.len()..].to_vec();
+            // The receiver belongs to this page. Dropping it stops the scan
+            // after the current probe and discards any stale replies.
+            let (tx, rx) = mpsc::channel();
+            self.worker = Some(rx);
+            std::thread::spawn(move || {
+                for clip in remaining {
+                    if tx.send(video::has_sound(&clip)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    }
+
+    fn show(&self, index: usize) -> bool {
+        !self.enabled || self.matches.get(index) == Some(&true)
+    }
+}
+
 pub struct Deck {
     query: String,
     searched: String,
@@ -14,6 +63,7 @@ pub struct Deck {
     page: u32,
     more: bool,
     results: Vec<Clip>,
+    sound: SoundFilter,
     job: Option<mpsc::Receiver<anyhow::Result<ResultData>>>,
     message: String,
     candidate: Option<Box<(Video, Sample)>>,
@@ -101,6 +151,7 @@ impl Default for Deck {
             page: 0,
             more: false,
             results: vec![],
+            sound: Default::default(),
             job: None,
             message: "CC0, CC BY and CC BY-SA  ·  Up to 6s".into(),
             candidate: None,
@@ -112,6 +163,7 @@ impl Default for Deck {
 impl Deck {
     fn reset_search(&mut self) {
         self.results.clear();
+        self.sound.reset();
         self.provider = None;
         self.page = 0;
         self.more = false;
@@ -138,6 +190,7 @@ impl Deck {
                 self.provider = Some(provider);
                 self.page = page;
                 self.more = more;
+                self.sound.reset();
                 self.results = list;
                 self.message = if self.results.is_empty() {
                     "No matching CC videos on this page.".into()
@@ -218,7 +271,10 @@ impl Deck {
                 }
             });
         });
+        ui.checkbox(&mut self.sound.enabled, "Sound only")
+            .on_hover_text("Check the first six seconds of online clips in the background. Downloads up to 2 MiB per clip. Unverified clips stay hidden.");
         if let Some(page) = request {
+            self.sound.worker = None;
             let term = self.searched.clone();
             // Page through the provider that answered, even if Commons recovers.
             let source = self.provider.unwrap_or(self.source);
@@ -228,18 +284,45 @@ impl Deck {
                 Ok(ResultData::List(provider, list, more, page))
             });
         }
+        if self.job.is_none() || self.sound.worker.is_some() {
+            self.sound.update(&self.results);
+        }
         if let Some(provider) = self.provider {
-            ui.colored_label(
-                AQUA,
-                format!("{}  ·  {}", provider.name(), self.results.len()),
-            );
+            let count = self.results.len();
+            let shown = (0..count).filter(|&idx| self.sound.show(idx)).count();
+            ui.colored_label(AQUA, format!("{}  ·  {shown}", provider.name()));
+            if self.sound.enabled && count > 0 {
+                if self.sound.matches.len() < count {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        label(
+                            ui,
+                            format!("Checking audio  {} / {count}", self.sound.matches.len()),
+                        );
+                    });
+                } else if shown == 0 {
+                    label(ui, "No confirmed sound on this page.");
+                }
+                if self.sound.skipped > 0 {
+                    label(ui, format!("{} could not be verified", self.sound.skipped));
+                }
+            }
         }
         label(ui, &self.message);
         let mut pick = None;
         ScrollArea::vertical()
-            .id_salt(("videos", self.provider, &self.searched, self.page))
+            .id_salt((
+                "videos",
+                self.provider,
+                &self.searched,
+                self.page,
+                self.sound.enabled,
+            ))
             .show(ui, |ui| {
-                for clip in &self.results {
+                for (idx, clip) in self.results.iter().enumerate() {
+                    if !self.sound.show(idx) {
+                        continue;
+                    }
                     ui.separator();
                     let active = self
                         .candidate
@@ -738,6 +821,25 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sound_only_hides_unchecked_results_and_resets_on_page_change() {
+        let mut filter = SoundFilter {
+            enabled: true,
+            matches: vec![true, false],
+            ..Default::default()
+        };
+        assert!(filter.show(0));
+        assert!(!filter.show(1));
+        assert!(!filter.show(2));
+        let (tx, rx) = mpsc::channel();
+        filter.worker = Some(rx);
+        filter.reset();
+        assert!(tx.send(Ok(true)).is_err());
+        assert!(!filter.show(0));
+        filter.enabled = false;
+        assert!(filter.show(0));
+    }
+
     #[test]
     fn adding_two_videos_keeps_separate_instruments_and_layers() {
         let mut song = Song::blank();
