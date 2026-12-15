@@ -5,21 +5,47 @@ fn slider(ui: &mut Ui, name: &str, x: &mut f32, max: f32) -> bool {
 }
 use crate::envelope::envelope;
 impl App {
+    pub(super) fn media_track(&self) -> usize {
+        self.browser_target
+            .filter(|&ch| ch < self.song.tracks.len())
+            .unwrap_or(self.cursor.ch)
+    }
+
+    pub(super) fn media_track_picker(&mut self, ui: &mut Ui) {
+        let mut target = self.media_track();
+        label(ui, "TRACK");
+        ComboBox::from_id_salt("media track")
+            .width(164.)
+            .selected_text(format!("{target:02X}  {}", self.song.tracks[target].name))
+            .show_ui(ui, |ui| {
+                for (ch, track) in self.song.tracks.iter().enumerate() {
+                    ui.selectable_value(&mut target, ch, format!("{ch:02X}  {}", track.name));
+                }
+            });
+        self.browser_target = Some(target);
+    }
+
     pub fn inspector(&mut self, ui: &mut Ui) {
         ui.spacing_mut().slider_width = 117.;
+        let browsing = self.view == View::Samples;
+        if browsing {
+            ui.horizontal(|ui| self.media_track_picker(ui));
+        }
+        let (track, sound) = if browsing {
+            let target = self.media_track();
+            (target, target)
+        } else {
+            (self.cursor.ch, self.track_sound())
+        };
         ui.horizontal(|ui| {
-            label(ui, "INSTRUMENT");
-            if ui.small_button("−").clicked() {
-                self.instrument = self.instrument.saturating_sub(1);
-            }
-            if ui.small_button("+").clicked() {
-                self.instrument = (self.instrument + 1).min(self.song.instruments.len() - 1);
+            if !browsing {
+                label(ui, format!("TRACK {track:02X}"));
             }
             if ui.small_button("▶ Test").clicked() {
                 self.player.preview_note(
-                    self.instrument,
+                    sound,
                     if matches!(
-                        self.song.instruments[self.instrument].kind,
+                        self.song.instruments[sound].kind,
                         Kind::Kick | Kind::Snare | Kind::Hat | Kind::Clap
                     ) {
                         36
@@ -29,28 +55,17 @@ impl App {
                 );
             }
         });
-        ComboBox::from_id_salt("instrument")
-            .width(ui.available_width() - 2.)
-            .selected_text(format!(
-                "{:02X}   {}",
-                self.instrument, self.song.instruments[self.instrument].name
-            ))
-            .show_ui(ui, |ui| {
-                for (j, i) in self.song.instruments.iter().enumerate() {
-                    ui.selectable_value(&mut self.instrument, j, format!("{j:02X}  {}", i.name));
-                }
-            });
-        if self.song.instruments[self.instrument].kind == Kind::Video {
-            self.deck
-                .monitor(ui, &self.player, &self.song, self.instrument);
+        let old_kind = self.song.instruments[sound].kind;
+        let mut kind = old_kind;
+        if track != sound {
+            ui.colored_label(PEACH, format!("Shared sound · {}", self.song.instruments[sound].name))
+                .on_hover_text("This note uses a sound from an older or imported song. Edits affect all notes using it.");
         }
-        let i = &mut self.song.instruments[self.instrument];
-        let old_kind = i.kind;
         ui.horizontal(|ui| {
-            label(ui, "Engine");
+            label(ui, "Sound");
             ComboBox::from_id_salt("kind")
                 .width(146.)
-                .selected_text(format!("{:?}", i.kind))
+                .selected_text(format!("{kind:?}"))
                 .show_ui(ui, |ui| {
                     for k in [
                         Kind::Analog,
@@ -63,14 +78,18 @@ impl App {
                         Kind::Clap,
                         Kind::Midi,
                     ] {
-                        ui.selectable_value(&mut i.kind, k, format!("{k:?}"));
+                        ui.selectable_value(&mut kind, k, format!("{k:?}"));
                     }
                 });
         });
-        let mut edit = old_kind != i.kind;
+        let mut edit = old_kind != kind;
         if edit {
-            let mut previous = std::mem::replace(i, Instrument::preset(i.kind));
-            previous.kind = old_kind;
+            self.remember();
+            let i = &mut self.song.instruments[sound];
+            let previous = std::mem::replace(i, Instrument::preset(kind));
+            if track == sound && self.song.tracks[track].name == previous.name {
+                self.song.tracks[track].name.clone_from(&i.name);
+            }
             i.channel = previous.channel;
             video::inherit_media(i, previous.clone());
             i.device = previous.device;
@@ -78,14 +97,22 @@ impl App {
         }
         ui.horizontal(|ui| {
             label(ui, "Name");
-            edit |= ui
+            let name = &mut self.song.tracks[track].name;
+            if ui
                 .add(
-                    TextEdit::singleline(&mut i.name)
-                        .char_limit(24)
+                    TextEdit::singleline(name)
+                        .char_limit(16)
                         .desired_width(168.),
                 )
-                .changed();
+                .changed()
+            {
+                edit = true;
+            }
         });
+        if kind == Kind::Video {
+            self.deck.monitor(ui, &self.player, &self.song, sound);
+        }
+        let i = &mut self.song.instruments[sound];
         ui.separator();
         if i.kind == Kind::Video {
             if ui.button("Video player   F9").clicked() {
@@ -96,7 +123,7 @@ impl App {
                 i,
                 self.player
                     .video_frame()
-                    .filter(|(id, _)| *id == self.instrument)
+                    .filter(|(id, _)| *id == sound)
                     .map(|(_, f)| f),
             );
             ui.separator();
@@ -242,20 +269,6 @@ impl App {
                 );
             }
         }
-        ui.separator();
-        label(ui, "INSTRUMENT BANK");
-        for (n, item) in self.song.instruments.iter().enumerate() {
-            let color = if n == self.instrument { LIME } else { MUTED };
-            if ui
-                .selectable_label(
-                    n == self.instrument,
-                    RichText::new(format!("{n:02X}  {}", item.name)).color(color),
-                )
-                .clicked()
-            {
-                self.instrument = n;
-            }
-        }
         if edit {
             self.change();
         }
@@ -282,11 +295,11 @@ pub fn help(ui: &mut Ui) {
  ("Cmd/Ctrl + scroll","Transpose selected notes up or down by semitones. Undo restores one gesture."),
  ("Cmd/Ctrl + C X V Z","Copy, cut, paste and undo tracker edits"),
  ("Track + / −","Add a note column for a chord or remove an empty one. Up to four notes per track."),
- ("Show IN","Reveal instrument numbers. Tracks using multiple instruments show them automatically."),
+ ("Track sound","Select a track in F2 and choose Sound. Pasting notes keeps the destination sound."),
  ("F7   Visuals","Choose Horizon, Orbit or Scope per audio layer. Video layers play clips."),
- ("F9   Video","Browse Commons or local clips. Load a clip and its audio into a Video instrument."),
+ ("F9   Video","Browse Commons or local clips. Load a clip and its audio onto a Video track."),
  ("Envelopes","Drag A, D and R horizontally. Drag S vertically."),
- ("IN   VL   FX   VV","Enter two hex digits for instrument, velocity, effect and value"),
+ ("VL   FX   VV","Enter two hex digits for velocity, effect and value"),
  ("Qxy","Retrigger every y ticks. Q72 halves volume every 2 ticks. Q00 recalls the last setting."),
  ("LB0 / LB1–LBF","Mark a local loop start / repeat that track section 1–15 extra times."),
  ("TRK LEN","0 follows ROWS. Other lengths cycle across repeats of the same pattern."),
@@ -294,7 +307,7 @@ pub fn help(ui: &mut Ui) {
  ("05 / 06","Acid slide / accent"),
  ("07 / 08","Set delay / reverb send (00–FF)"),
  ("80–FF","MIDI controller number + 80 hex. Value 00–7F."),
- ("F4   Samples","Preview, then load into the selected instrument. Root note C-4."),
+ ("F4   Samples","Preview, then load onto the selected track. Root note C-4."),
  ("F6   Order","← → pattern, ↑ ↓ step, Enter insert, Shift+Enter append, R replace, D repeat."),
  ("F6   Arrange","Drag a step or Shift+↑ ↓ to reorder. E edits a step. Delete removes it."),
  ("WAV","Render the complete order with a two-second tail. External MIDI is excluded."),

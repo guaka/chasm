@@ -44,6 +44,7 @@ fn main() -> eframe::Result {
                     .expect("embedded Chasm icon"),
             )
             .with_inner_size([1280., 800.])
+            .with_maximized(true)
             .with_min_inner_size([950., 630.]),
         ..Default::default()
     };
@@ -99,7 +100,6 @@ struct App {
     presentation: Option<Presentation>,
     preview_click: Option<(View, f64, Pos2)>,
     pattern: usize,
-    instrument: usize,
     browser_target: Option<usize>,
     cursor: Cursor,
     undo: Vec<Song>,
@@ -114,7 +114,6 @@ struct App {
     browser: Browser,
     visuals: visuals::Stage,
     deck: video::Deck,
-    show_instruments: bool,
     movie: Option<std::sync::Arc<movie::Progress>>,
     job: Option<mpsc::Receiver<anyhow::Result<Completed>>>,
     path: Option<PathBuf>,
@@ -157,7 +156,6 @@ impl App {
             presentation: None,
             preview_click: None,
             pattern: 0,
-            instrument: 0,
             browser_target: None,
             cursor: Cursor::default(),
             undo: vec![],
@@ -172,7 +170,6 @@ impl App {
             browser: Browser::default(),
             visuals: Default::default(),
             deck: Default::default(),
-            show_instruments: false,
             movie: None,
             job: None,
             path: None,
@@ -323,7 +320,6 @@ impl App {
         self.clip.clear();
         self.pattern = 0;
         self.browser_target = None;
-        self.sync_instrument();
         self.player.update(self.song.clone());
         self.path = path;
         self.dirty = false;
@@ -718,12 +714,7 @@ impl App {
                     });
                 });
             });
-        // The media panels share the inspector but have their own load target.
-        let browsing = matches!(self.view, View::Video | View::Samples);
-        let entry = self.instrument;
-        if browsing {
-            self.instrument = self.browser_target.take().unwrap_or(entry);
-        } else {
+        if !matches!(self.view, View::Video | View::Samples) {
             self.browser_target = None;
         }
         if self.view == View::Video {
@@ -744,10 +735,11 @@ impl App {
                 .show(ctx, |ui| {
                     self.with_preview(ui, false, |app, ui| {
                         ScrollArea::vertical().show(ui, |ui| {
+                            app.inspector(ui);
                             if app.view == View::Pattern {
+                                ui.separator();
                                 app.track_graphics(ui, app.cursor.ch);
                             }
-                            app.inspector(ui);
                         });
                     })
                 });
@@ -763,10 +755,6 @@ impl App {
                 View::Video => self.video_panel(ui),
                 View::Help => self.with_preview(ui, true, |_, ui| panels::help(ui)),
             });
-        if browsing {
-            self.browser_target = Some(self.instrument);
-            self.instrument = entry;
-        }
         if self.pattern != previous_pattern && !self.follow && self.player.position().is_some() {
             self.player.queue_pattern(self.pattern);
             self.queued_pattern = Some(self.pattern);
@@ -834,10 +822,14 @@ mod tests {
         app.cursor.row = 4;
         app.song.patterns[0].rows[4][3].note = Some(48);
         app.song.patterns[0].rows[4][3].instrument = 7;
-        app.sync_instrument();
         app.duplicate_pattern();
         assert_eq!(
-            (app.pattern, app.cursor.ch, app.cursor.row, app.instrument),
+            (
+                app.pattern,
+                app.cursor.ch,
+                app.cursor.row,
+                app.track_sound()
+            ),
             (1, 3, 0, 7)
         );
         app.view = View::Video;
@@ -850,7 +842,7 @@ mod tests {
         assert_eq!(app.song.patterns[0].rows[0][3].note, None);
         app.undo();
         app.undo();
-        assert_eq!((app.pattern, app.cursor.ch, app.instrument), (0, 3, 7));
+        assert_eq!((app.pattern, app.cursor.ch, app.track_sound()), (0, 3, 7));
     }
 
     #[test]
@@ -890,9 +882,9 @@ mod tests {
         click(&mut app, center);
         assert!(app.presentation.is_none() && app.view == View::Pattern);
         app.view = View::Visuals;
-        draw(&ctx, &mut app, vec![Event::PointerMoved(center)]);
-        click(&mut app, pos2(320., 290.));
-        click(&mut app, pos2(320., 290.));
+        draw(&ctx, &mut app, vec![Event::PointerMoved(corner)]);
+        click(&mut app, corner);
+        click(&mut app, corner);
         assert!(app.presentation.is_some());
         draw(&ctx, &mut app, vec![key(Key::Escape)]);
         assert!(app.presentation.is_none() && app.view == View::Visuals);

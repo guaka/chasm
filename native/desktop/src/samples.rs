@@ -208,6 +208,7 @@ fn sound_row(ui: &mut Ui, item: &Item, selected: bool) -> bool {
 
 impl App {
     pub(super) fn samples(&mut self, ui: &mut Ui) {
+        let target = self.media_track();
         let mut search = None;
         let mut fetch = None;
         let browser = &mut self.browser;
@@ -264,7 +265,7 @@ impl App {
             let Some((item, sample)) = &browser.selected else {
                 label(
                     ui,
-                    "Select a sound to preview and load it into the active instrument.",
+                    "Select a sound to preview and load it onto the selected track.",
                 );
                 return;
             };
@@ -303,15 +304,19 @@ impl App {
                         self.status = e.to_string();
                     }
                 }
-                if accent(ui, &format!("Load into {:02X}", self.instrument)) {
+                if accent(ui, &format!("Load onto track {:02X}", target)) {
                     assign = Some(sample.clone());
                 }
             });
         });
         if let Some(sample) = assign {
             self.remember();
-            self.status = format!("Loaded {} into {:02X}", sample.title, self.instrument);
-            let previous = &self.song.instruments[self.instrument];
+            self.status = format!("Loaded {} onto track {:02X}", sample.title, target);
+            let previous = &self.song.instruments[target];
+            let track = &mut self.song.tracks[target];
+            if track.name == previous.name {
+                track.name = sample.title.chars().take(16).collect();
+            }
             let mut preset = Instrument::preset(Kind::Sampler);
             video::inherit_media(&mut preset, previous.clone());
             if previous.kind == Kind::Sampler {
@@ -320,7 +325,7 @@ impl App {
                 preset.cutoff = previous.cutoff;
                 preset.resonance = previous.resonance;
             }
-            self.song.instruments[self.instrument] = Instrument {
+            self.song.instruments[target] = Instrument {
                 name: sample.title.chars().take(24).collect(),
                 sample: Some(sample),
                 ..preset

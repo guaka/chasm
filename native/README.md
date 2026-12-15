@@ -21,11 +21,13 @@ The script generates the icon from `desktop/Chasm.png` and uses a local ad-hoc s
 
 ## Make a track
 
+In **F2**, click a track name or note cell and choose **Sound** in the sidebar. Each track has its own sound settings. Choose **Video** for a clip and its soundtrack, then open **F9** to load it.
+
 1. Press **Space** to hear pattern 00. Select **Song** to hear the full order. F5 restarts and F8 stops playback and previews.
 2. Click **New** for an empty pattern. On track 00 set OCT to 2, STEP to 4, then tap Z four times. Each note triggers a kick and advances four rows. Use Home and Tab to move to the snare track.
 3. On track 03 the Acid preset responds to slide and accent. Try Z, X and V. Set a note off with the semicolon key.
-4. Choose instrument 06 in the right bank. Press **F4**, search Openverse or select a local file, click a result to audition, then click **Load into 06**. This changes every event that uses instrument 06. Return to **F2** and enter C-4 on track 06 for original speed.
-5. For hardware, choose instrument 07, select a MIDI output and channel, and optionally set a program. **Test** auditions the instrument. Add notes on track 07. Clock goes to assigned outputs when enabled. The app can drive external devices even if the default audio output fails to open.
+4. Select track 06. Press **F4**, search Openverse or select a local file, click a result to audition, then click **Load onto track 06**. Return to **F2** and enter C-4 on track 06 for original speed.
+5. For hardware, select track 07, select a MIDI output and channel, and optionally set a program. **Test** auditions the instrument. Add notes on track 07. Clock goes to assigned outputs when enabled. The app can drive external devices even if the default audio output fails to open.
 6. **F3** opens the mixer. Click a track name or FX cell to edit its insert chain. Use the arrows to reorder up to four effects. Drag volume, pan or sends and double-click to reset. Track meters show post-fader internal audio. Send A feeds a tempo-synced delay and B feeds a room reverb.
 7. **F6** creates or duplicates patterns. Select a pattern and append it to the song, reorder positions with arrows or use Repeat. **WAV** renders one pass through the order and two seconds of release into a stereo 48 kHz, 16-bit file. Audio from external hardware is excluded.
 8. Arrange visible layers in **F7**, then choose **MP4** next to **WAV**. This exports the scene without controls at 1280 × 720, 30 fps (H.264), with the same order, internal mix and two-second tail as WAV (stereo AAC at 192 kb/s). Export uses a snapshot, so you can keep editing. The status bar shows rendered time and a Cancel button. You need a compatible GPU and FFmpeg with libx264 and AAC (`brew install ffmpeg` on macOS). Leave space alongside the destination for temporary audio and video files.
@@ -48,9 +50,9 @@ The script generates the icon from `desktop/Chasm.png` and uses a local ad-hoc s
 | F1 | Show keyboard and effect reference |
 | Cmd/Ctrl + 1 through 9 | Invoke F1 through F9 without Fn |
 
-**+** beside PAT duplicates the current pattern and selects the independent copy. Use **F6 → + New** for a blank pattern. Neither action adds a song step. Pasting into a track with hidden IN keeps its sound. Enable **Show IN** to paste instrument numbers too. Editing an existing pitch keeps its instrument. Use IN to change it.
+**+** beside PAT duplicates the current pattern and selects the independent copy. Use **F6 → + New** for a blank pattern. Neither action adds a song step. Pasting notes keeps the destination sound. Older and imported songs retain their existing note assignments. If the sidebar shows **Shared sound**, edits apply to all notes using that sound.
 
-Track, instrument, row and pattern IDs are hexadecimal and start at 00. Type two hex digits in IN, VL, FX and VV for instrument, velocity (00–7F), command and parameter. Set STEP to zero to stay on the same row. Click **+** on a track header to add up to three more note columns. Set STEP to 0 and use the arrow keys to enter a chord across one row. All four notes share the row’s instrument, volume and effect. New notes replace only their own columns. Blank columns let earlier notes ring, so you can change the bass under a held chord. A semicolon in the first note column releases the entire chord, while a semicolon in an extra column releases only that voice. Use **−** to remove an empty final column. **Show IN** reveals instrument numbers everywhere. Tracks using more than one instrument in a pattern show IN automatically.
+Track, row and pattern IDs are hexadecimal and start at 00. Type two hex digits in VL, FX and VV for velocity (00–7F), command and parameter. Set STEP to zero to stay on the same row. Click **+** on a track header to add up to three more note columns. Set STEP to 0 and use the arrow keys to enter a chord across one row. All four notes share the row’s instrument, volume and effect. New notes replace only their own columns. Blank columns let earlier notes ring, so you can change the bass under a held chord. A semicolon in the first note column releases the entire chord, while a semicolon in an extra column releases only that voice. Use **−** to remove an empty final column.
 
 | FX | VV |
 | --- | --- |
@@ -88,7 +90,7 @@ In **F3** select a track and scroll the right rack to **Shared Sends**. Set dela
 
 ### Visuals and video instruments
 
-Press **F7** or start with `cargo run --release -p chasm-desktop -- --visuals`. Horizon draws a moving landscape, Orbit wraps the waveform into rings and Scope plots the live signal. These work offline. Click the live preview in the bottom-right corner to expand it.
+Press **F7** or start with `cargo run --release -p chasm-desktop -- --visuals`. Horizon draws a moving landscape, Orbit wraps the waveform into rings and Scope plots the live signal. These work offline. Click the corner preview to open the visual mixer. Use **Large preview** to expand the scene.
 
 In the **F2** pattern sidebar or **F3** mixer track settings, choose **Horizon**, **Orbit** or **Scope** under **Track / Visuals**. This adds the layer automatically. **Off** removes it. Use **F7** to arrange layers. Each uses only that track’s signal. Video layers play their instrument clip or another Video instrument’s picture. Older audio attachments stay stored but no longer trigger video loops.
 
@@ -96,11 +98,15 @@ Double-click the corner preview or F7 canvas to show just the visual mix in full
 
 Use **F7 → 3D depth** to adjust curved video screens and perspective in Horizon, Orbit and Scope. Zero restores the flat view. This setting is saved with the song. F9 shows the original video.
 
-Drag in the bottom-right preview or the large scene to position the selected layer. A click on the small preview still opens F7. Use the layer arrows to reorder, adjust Size and Opacity, or click Center to reset the position. Projects and autosave remember the mix.
+**F7** has one row per track. Click **+** to enable its visual layer or choose a source directly. Drag opacity, size, X or Y across enabled tracks to adjust several at once. Double-click a fader to reset it. **M** and **S** mute and solo the picture independently of the audio controls. Tracks silenced in F3 stay hidden. **Off** removes a layer.
 
-**F9** opens the separate video player. Search [Wikimedia Commons](https://commons.wikimedia.org/) or open a local clip. Each search page shows CC0, CC BY and CC BY-SA matches sorted by duration. Import uses FFmpeg (`brew install ffmpeg` on macOS) and takes up to the first six seconds at 512×288 and 20 fps. Click a title, then Preview. Copy credit includes source and license links. Check the original file page for reuse terms.
+Select a track name for settings and layer order. Drag inside the preview to move the selected layer. Drag a corner handle to resize it proportionally between 10% and 200%. Both gestures work in **Large preview** too. Click **Center** to reset the position. The arrows move it forward and backward. Projects, autosave and MP4 export use the same visual mix.
 
-- Choose **+ Add video** to put each clip and soundtrack on its own unused track. **Replace** overwrites the selected instrument. The tabs above the player switch between clips and mark playing videos with ▶.
+**F9** opens the separate video player. Choose [Wikimedia Commons](https://commons.wikimedia.org/), [Internet Archive](https://archive.org/advancedsearch.php) or a local clip. **Auto** tries Commons first, then Internet Archive on a search error or an empty first page. Paging stays on the responding source. Results include CC0, CC BY and CC BY-SA. Archive search targets items up to 64 MiB and imports the smallest supported video in each item. Unknown durations appear last. Import uses FFmpeg (`brew install ffmpeg` on macOS) and takes up to the first six seconds at 512×288 and 20 fps. Click a title, then Preview. Copy credit includes source and license links. Check the original file page for reuse terms.
+
+Enable **Sound only** in F9 to show online results as Chasm confirms audio. It checks cached soundtracks first, otherwise it reads up to 2 MiB of media per result and checks up to the first six seconds. Clips with missing, silent or unverified audio stay hidden. Turn the filter off to see every result, including clips with a quiet intro or a file index at the end.
+
+- Choose **+ Add video** to put each clip and soundtrack on its own unused track. **Replace** changes the selected track’s sound and picture. The tabs above the player switch between clips and mark playing videos with ▶.
 - Select each tab and click **Insert C-4** at the same pattern row to start the videos together. You can also sequence them independently in F2. Use F7 to move, size and blend their layers. WAV export includes both soundtracks.
 - Edit the instrument’s frame In and Out points, Loop, Reverse, Pitch and Blend in F9 or the instrument panel. The active instrument clip appears behind the graphics in F7 and the corner preview. Blend controls picture opacity. At zero only the graphics remain. Unassigned browser previews stay in F9. C-4 at zero pitch plays at original speed in Free mode. Choose 2, 4, 8 or 16 beats to fit the trimmed clip to tempo. Changing pitch changes playback speed.
 
@@ -112,7 +118,7 @@ Kick, snare, hat and clap use C-2 as their reference. Play notes across the keyb
 
 Drag A, D and R horizontally to adjust timing. Drag S vertically for sustain. Both the filter and amp envelopes also have sliders.
 
-Select Analog, Acid or Sampler in the instrument panel. Samples play dry by default. Moving cutoff, resonance or the filter envelope enables the sampler low-pass filter. Uncheck it to bypass without losing settings. The sample browser auditions the raw file. Use Test in the instrument panel to audition the processed sound. Filter Depth is measured in octaves. Positive values raise cutoff, negative values lower it, and zero leaves the original sound unchanged. The orange envelope has its own attack, decay, sustain and release. On Acid it modulates the existing accent sweep. Slides keep the envelope running.
+Select Analog, Acid or Sampler in the track sidebar. Samples play dry by default. Moving cutoff, resonance or the filter envelope enables the sampler low-pass filter. Uncheck it to bypass without losing settings. The sample browser auditions the raw file. Use Test in the instrument panel to audition the processed sound. Filter Depth is measured in octaves. Positive values raise cutoff, negative values lower it, and zero leaves the original sound unchanged. The orange envelope has its own attack, decay, sustain and release. On Acid it modulates the existing accent sweep. Slides keep the envelope running.
 
 Try a cutoff of 350 Hz, depth +4, a short attack, 0.28 s decay and 0.2 sustain. Set the amp release longer than the filter release to hear the entire sweep after note off.
 

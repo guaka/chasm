@@ -7,7 +7,7 @@ fn db(gain: f32) -> String {
         format!("{:.1}", 20. * gain.log10())
     }
 }
-fn text(ui: &Ui, at: Pos2, value: &str, color: Color32) {
+pub(super) fn text(ui: &Ui, at: Pos2, value: &str, color: Color32) {
     ui.painter().text(
         at,
         Align2::CENTER_CENTER,
@@ -18,26 +18,30 @@ fn text(ui: &Ui, at: Pos2, value: &str, color: Color32) {
 }
 
 #[derive(Clone, Copy)]
-enum Control {
+pub(super) enum Control {
     Master { peak: f32 },
     Volume { peak: f32 },
     Pan,
     SendA,
     SendB,
+    Opacity,
+    Size,
+    PositionX,
+    PositionY,
 }
 
 // egui keeps drag ownership on the first widget. Share its column and
 // pointer segment before laying out rows so upward and downward sweeps agree.
 #[derive(Clone, Copy)]
-struct Sweep {
+pub(super) struct Sweep {
     column: Control,
     from: Pos2,
-    to: Pos2,
-    started: bool,
+    pub(super) to: Pos2,
+    pub(super) started: bool,
 }
 
 impl Sweep {
-    fn read(ui: &Ui) -> Option<Self> {
+    pub(super) fn read(ui: &Ui) -> Option<Self> {
         let ctx = ui.ctx();
         let id = ctx.dragged_id().or_else(|| ctx.drag_stopped_id())?;
         let to = ui.input(|i| i.pointer.interact_pos())?;
@@ -80,12 +84,22 @@ impl Sweep {
     }
 }
 
-fn bar(ui: &mut Ui, width: f32, x: &mut f32, kind: Control, sweep: Option<Sweep>) -> bool {
+pub(super) fn bar(
+    ui: &mut Ui,
+    width: f32,
+    x: &mut f32,
+    kind: Control,
+    sweep: Option<Sweep>,
+) -> bool {
     let (color, caption, reset) = match kind {
         Control::Volume { .. } | Control::Master { .. } => (LIME, "Volume in dB", 0.72),
         Control::Pan => (Color32::LIGHT_BLUE, "Pan", 0.),
         Control::SendA => (AQUA, "Send A · Delay", 0.),
         Control::SendB => (PEACH, "Send B · Reverb", 0.),
+        Control::Opacity => (LIME, "Opacity", 1.),
+        Control::Size => (AQUA, "Layer size", 0.5),
+        Control::PositionX => (Color32::LIGHT_BLUE, "Horizontal position", 0.5),
+        Control::PositionY => (PEACH, "Vertical position", 0.5),
     };
     let pan = matches!(kind, Control::Pan);
     let before = *x;
@@ -121,6 +135,12 @@ fn bar(ui: &mut Ui, width: f32, x: &mut f32, kind: Control, sweep: Option<Sweep>
             } else {
                 pos * 2. - 1.
             }
+        } else if matches!(kind, Control::PositionX | Control::PositionY)
+            && (pos - 0.5).abs() < 0.025
+        {
+            0.5
+        } else if matches!(kind, Control::Size) {
+            pos.max(0.05)
         } else {
             pos
         };
@@ -147,6 +167,7 @@ fn bar(ui: &mut Ui, width: f32, x: &mut f32, kind: Control, sweep: Option<Sweep>
         Control::Volume { .. } | Control::Master { .. } => db(*x),
         Control::Pan if *x == 0. => "C".into(),
         Control::Pan => format!("{} {:.0}", if *x < 0. { "L" } else { "R" }, x.abs() * 100.),
+        Control::Size => format!("{:.0}%", *x * 200.),
         _ => format!("{:.0}%", *x * 100.),
     };
     text(ui, rect.center(), &value, Color32::WHITE);
@@ -187,7 +208,7 @@ fn meter(ui: &Ui, r: Rect, peak: f32) {
     }
 }
 
-fn toggle(ui: &mut Ui, name: &str, on: &mut bool, color: Color32, help: &str) -> bool {
+pub(super) fn toggle(ui: &mut Ui, name: &str, on: &mut bool, color: Color32, help: &str) -> bool {
     let bg = if *on {
         color
     } else {

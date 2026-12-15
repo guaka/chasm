@@ -36,14 +36,12 @@ impl App {
             Ok(Some((song, editor))) => {
                 self.replace(song, editor.project);
                 self.pattern = editor.pattern.min(self.song.patterns.len() - 1);
-                self.instrument = editor.instrument.min(self.song.instruments.len() - 1);
                 self.cursor.ch = editor.track.min(self.song.tracks.len() - 1);
                 self.cursor.row = editor
                     .row
                     .min(self.song.patterns[self.pattern].track_length(self.cursor.ch) - 1);
                 self.cursor.field = editor.field;
-                self.cursor
-                    .reconcile(&self.song.patterns[self.pattern], self.show_instruments);
+                self.cursor.reconcile(&self.song.patterns[self.pattern]);
                 self.octave = editor.octave.min(8);
                 self.step = editor.step.min(16);
                 self.song_mode = editor.song_mode;
@@ -75,7 +73,7 @@ impl App {
     fn editor_state(&self) -> EditorState {
         EditorState {
             pattern: self.pattern,
-            instrument: self.instrument,
+            instrument: self.cursor.ch, // Retained for older session readers.
             track: self.cursor.ch,
             row: self.cursor.row,
             field: self.cursor.field,
@@ -162,7 +160,6 @@ mod tests {
             app.song.instruments[6].sample_filter = true;
             app.song.instruments[6].filter_env.depth = -2.;
             app.pattern = 1;
-            app.instrument = 6;
             app.step = 4;
             app.song.patterns[1].note_columns[6] = 4;
             app.cursor.field = 7;
@@ -193,7 +190,7 @@ mod tests {
         assert_eq!(
             (
                 reopened.pattern,
-                reopened.instrument,
+                reopened.track_sound(),
                 reopened.cursor.row,
                 reopened.cursor.ch,
                 reopened.step

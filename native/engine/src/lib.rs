@@ -49,6 +49,10 @@ pub enum LayerSource {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VideoLayer {
+    #[serde(default)]
+    pub mute: bool,
+    #[serde(default)]
+    pub solo: bool,
     pub source: LayerSource,
     pub track: usize,
     pub opacity: f32,
@@ -475,6 +479,8 @@ impl Song {
             };
             self.video_layers_cleared = false;
             self.video_layers.push(VideoLayer {
+                mute: false,
+                solo: false,
                 source,
                 track,
                 opacity: if self.video_layers.is_empty() {

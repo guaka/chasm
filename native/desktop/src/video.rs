@@ -1,17 +1,69 @@
 use super::*;
-use library::video::{self, Clip, FPS, FRAME, HEIGHT, WIDTH};
+use library::video::{self, Clip, FPS, FRAME, HEIGHT, Source, WIDTH};
 
 enum ResultData {
-    List(Vec<Clip>, bool, u32),
+    List(Source, Vec<Clip>, bool, u32),
     Loaded(Box<(Video, Sample)>),
+}
+
+#[derive(Default)]
+struct SoundFilter {
+    enabled: bool,
+    matches: Vec<bool>,
+    skipped: usize,
+    worker: Option<mpsc::Receiver<anyhow::Result<bool>>>,
+}
+
+impl SoundFilter {
+    fn reset(&mut self) {
+        self.worker = None;
+        self.matches.clear();
+        self.skipped = 0;
+    }
+
+    fn update(&mut self, clips: &[Clip]) {
+        if !self.enabled {
+            self.worker = None;
+            return;
+        }
+        if let Some(rx) = &self.worker {
+            for result in rx.try_iter() {
+                self.skipped += usize::from(result.is_err());
+                self.matches.push(result.unwrap_or(false));
+            }
+        }
+        if self.matches.len() == clips.len() {
+            self.worker = None;
+        } else if self.worker.is_none() {
+            let remaining = clips[self.matches.len()..].to_vec();
+            // The receiver belongs to this page. Dropping it stops the scan
+            // after the current probe and discards any stale replies.
+            let (tx, rx) = mpsc::channel();
+            self.worker = Some(rx);
+            std::thread::spawn(move || {
+                for clip in remaining {
+                    if tx.send(video::has_sound(&clip)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    }
+
+    fn show(&self, index: usize) -> bool {
+        !self.enabled || self.matches.get(index) == Some(&true)
+    }
 }
 
 pub struct Deck {
     query: String,
     searched: String,
+    source: Source,
+    provider: Option<Source>,
     page: u32,
     more: bool,
     results: Vec<Clip>,
+    sound: SoundFilter,
     job: Option<mpsc::Receiver<anyhow::Result<ResultData>>>,
     message: String,
     candidate: Option<Box<(Video, Sample)>>,
@@ -94,9 +146,12 @@ impl Default for Deck {
         Self {
             query: "waves".into(),
             searched: String::new(),
+            source: Source::Auto,
+            provider: None,
             page: 0,
             more: false,
             results: vec![],
+            sound: Default::default(),
             job: None,
             message: "CC0, CC BY and CC BY-SA  ·  Up to 6s".into(),
             candidate: None,
@@ -106,6 +161,14 @@ impl Default for Deck {
     }
 }
 impl Deck {
+    fn reset_search(&mut self) {
+        self.results.clear();
+        self.sound.reset();
+        self.provider = None;
+        self.page = 0;
+        self.more = false;
+    }
+
     fn run(&mut self, work: impl FnOnce() -> anyhow::Result<ResultData> + Send + 'static) {
         let (tx, rx) = mpsc::channel();
         self.job = Some(rx);
@@ -123,14 +186,16 @@ impl Deck {
         self.job = None;
         match result {
             Err(e) => self.message = format!("{e:#}"),
-            Ok(ResultData::List(list, more, page)) => {
+            Ok(ResultData::List(provider, list, more, page)) => {
+                self.provider = Some(provider);
                 self.page = page;
                 self.more = more;
+                self.sound.reset();
                 self.results = list;
                 self.message = if self.results.is_empty() {
                     "No matching CC videos on this page.".into()
                 } else {
-                    "Shortest first  ·  First 6s".into()
+                    "CC0, CC BY or CC BY-SA  ·  First 6s".into()
                 };
             }
             Ok(ResultData::Loaded(media)) => {
@@ -158,15 +223,38 @@ impl Deck {
                 self.run(move || Ok(ResultData::Loaded(Box::new(video::load_local(&path)?))));
             }
         });
-        label(ui, "Wikimedia Commons   /   video");
         let mut request = None;
         ui.add_enabled_ui(self.job.is_none(), |ui| {
+            let previous = self.source;
             ui.horizontal(|ui| {
-                let query = ui.add(TextEdit::singleline(&mut self.query).desired_width(183.));
+                label(ui, "Source");
+                ComboBox::from_id_salt("video source")
+                    .width(176.)
+                    .selected_text(self.source.name())
+                    .show_ui(ui, |ui| {
+                        for source in [Source::Auto, Source::Commons, Source::Archive] {
+                            ui.selectable_value(&mut self.source, source, source.name());
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "Auto tries Internet Archive if Commons fails or finds no usable clips.",
+                    );
+            });
+            if previous != self.source {
+                self.reset_search();
+                self.message = "CC0, CC BY and CC BY-SA  ·  Up to 6s".into();
+            }
+            ui.horizontal(|ui| {
+                let query = ui.add(
+                    TextEdit::singleline(&mut self.query)
+                        .desired_width((ui.available_width() - 86.).max(60.)),
+                );
                 if accent(ui, "Search")
                     || query.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
                 {
                     self.searched = self.query.clone();
+                    self.reset_search();
                     request = Some(0);
                 }
             });
@@ -183,20 +271,58 @@ impl Deck {
                 }
             });
         });
+        ui.checkbox(&mut self.sound.enabled, "Sound only")
+            .on_hover_text("Check the first six seconds of online clips in the background. Downloads up to 2 MiB per clip. Unverified clips stay hidden.");
         if let Some(page) = request {
+            self.sound.worker = None;
             let term = self.searched.clone();
+            // Page through the provider that answered, even if Commons recovers.
+            let source = self.provider.unwrap_or(self.source);
             self.message = "Searching…".into();
             self.run(move || {
-                let (list, more) = video::search(&term, page)?;
-                Ok(ResultData::List(list, more, page))
+                let (provider, list, more) = source.search(&term, page)?;
+                Ok(ResultData::List(provider, list, more, page))
             });
+        }
+        if self.job.is_none() || self.sound.worker.is_some() {
+            self.sound.update(&self.results);
+        }
+        if let Some(provider) = self.provider {
+            let count = self.results.len();
+            let shown = (0..count).filter(|&idx| self.sound.show(idx)).count();
+            ui.colored_label(AQUA, format!("{}  ·  {shown}", provider.name()));
+            if self.sound.enabled && count > 0 {
+                if self.sound.matches.len() < count {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        label(
+                            ui,
+                            format!("Checking audio  {} / {count}", self.sound.matches.len()),
+                        );
+                    });
+                } else if shown == 0 {
+                    label(ui, "No confirmed sound on this page.");
+                }
+                if self.sound.skipped > 0 {
+                    label(ui, format!("{} could not be verified", self.sound.skipped));
+                }
+            }
         }
         label(ui, &self.message);
         let mut pick = None;
         ScrollArea::vertical()
-            .id_salt(("videos", self.page))
+            .id_salt((
+                "videos",
+                self.provider,
+                &self.searched,
+                self.page,
+                self.sound.enabled,
+            ))
             .show(ui, |ui| {
-                for clip in &self.results {
+                for (idx, clip) in self.results.iter().enumerate() {
+                    if !self.sound.show(idx) {
+                        continue;
+                    }
                     ui.separator();
                     let active = self
                         .candidate
@@ -218,7 +344,9 @@ impl Deck {
                         pick = Some(clip.clone());
                     }
                     ui.horizontal(|ui| {
-                        label(ui, format!("{:.1}s", clip.seconds));
+                        if clip.seconds > 0. {
+                            label(ui, format!("{:.1}s", clip.seconds));
+                        }
                         ui.hyperlink_to(&clip.license, &clip.license_url);
                         ui.hyperlink_to("Source ↗", &clip.page);
                     });
@@ -544,27 +672,35 @@ fn load_video(song: &mut Song, id: usize, video: Video, sample: Sample) {
 impl App {
     pub(super) fn video_panel(&mut self, ui: &mut Ui) {
         self.deck.poll();
+        let target = self.media_track();
         ui.ctx().request_repaint_after(Duration::from_millis(25));
         ScrollArea::horizontal()
             .id_salt("loaded clips")
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     label(ui, "VIDEOS");
-                    for (id, i) in self.song.instruments.iter().enumerate() {
+                    for (id, i) in self
+                        .song
+                        .instruments
+                        .iter()
+                        .take(self.song.tracks.len())
+                        .enumerate()
+                    {
                         if i.kind != Kind::Video || i.video.is_none() {
                             continue;
                         }
                         let active = monitor_position(&self.player, id).is_some();
-                        let name =
-                            format!("{}{:02X}  {}", if active { "▶ " } else { "" }, id, i.name);
+                        let name = format!(
+                            "{}{:02X}  {}",
+                            if active { "▶ " } else { "" },
+                            id,
+                            self.song.tracks[id].name
+                        );
                         if ui
-                            .selectable_label(
-                                self.instrument == id && self.deck.candidate.is_none(),
-                                name,
-                            )
+                            .selectable_label(target == id && self.deck.candidate.is_none(), name)
                             .clicked()
                         {
-                            self.instrument = id;
+                            self.browser_target = Some(id);
                             self.deck.candidate = None;
                             if self.deck.audition {
                                 self.player.preview(std::sync::Arc::from([]), 48000);
@@ -577,39 +713,26 @@ impl App {
                 });
             });
         ui.horizontal_wrapped(|ui| {
-            label(ui, "TARGET");
-            ComboBox::from_id_salt("video target")
-                .width(176.)
-                .selected_text(format!(
-                    "{:02X}  {}",
-                    self.instrument, self.song.instruments[self.instrument].name
-                ))
-                .show_ui(ui, |ui| {
-                    for (idx, i) in self.song.instruments.iter().enumerate() {
-                        ui.selectable_value(
-                            &mut self.instrument,
-                            idx,
-                            format!("{idx:02X}  {}", i.name),
-                        );
-                    }
-                });
+            self.media_track_picker(ui);
             if ui.button("▶ Test C-4").clicked() {
                 self.deck.candidate = None;
-                self.player.preview_note(self.instrument, 60);
+                self.player.preview_note(self.media_track(), 60);
             }
             if ui.button("■ Stop").clicked() {
                 self.player.stop();
             }
         });
+        let target = self.media_track();
         let height = (ui.available_height() - 198.).max(125.);
         self.deck
-            .screen(ui, &self.player, &self.song, self.instrument, height, true);
+            .screen(ui, &self.player, &self.song, target, height, true);
         ScrollArea::vertical()
             .id_salt("video settings")
             .show(ui, |ui| self.video_settings(ui));
     }
 
     fn video_settings(&mut self, ui: &mut Ui) {
+        let target = self.media_track();
         if let Some(media) = &self.deck.candidate {
             ui.add(Label::new(format!("{}  ·  {}", media.0.title, media.0.creator)).truncate());
             let mut load = None;
@@ -630,15 +753,15 @@ impl App {
                 } else {
                     label(ui, "No unused track available");
                 }
-                if spare != Some(self.instrument)
+                if spare != Some(target)
                     && ui
                         .button(format!(
                             "Replace {:02X} · {}",
-                            self.instrument, self.song.instruments[self.instrument].name
+                            target, self.song.tracks[target].name
                         ))
                         .clicked()
                 {
-                    load = Some(self.instrument);
+                    load = Some(target);
                 }
                 cancel = ui.button("Cancel").clicked();
             });
@@ -654,14 +777,14 @@ impl App {
                 if let Some(id) = load {
                     self.remember();
                     load_video(&mut self.song, id, video, sample);
-                    self.instrument = id;
+                    self.browser_target = Some(id);
                     self.visuals.selected = Some(id);
                     self.change();
                     self.status = format!("Video {id:02X} ready · Add a C-4 to trigger it");
                 }
             }
-        } else if self.song.instruments[self.instrument].kind == Kind::Video {
-            let id = self.instrument;
+        } else if self.song.instruments[target].kind == Kind::Video {
+            let id = target;
             if id < self.song.tracks.len() && self.song.instruments[id].video.is_some() {
                 let p = &self.song.patterns[self.pattern];
                 let row = self.cursor.row.min(p.track_length(id) - 1);
@@ -698,6 +821,25 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sound_only_hides_unchecked_results_and_resets_on_page_change() {
+        let mut filter = SoundFilter {
+            enabled: true,
+            matches: vec![true, false],
+            ..Default::default()
+        };
+        assert!(filter.show(0));
+        assert!(!filter.show(1));
+        assert!(!filter.show(2));
+        let (tx, rx) = mpsc::channel();
+        filter.worker = Some(rx);
+        filter.reset();
+        assert!(tx.send(Ok(true)).is_err());
+        assert!(!filter.show(0));
+        filter.enabled = false;
+        assert!(filter.show(0));
+    }
+
     #[test]
     fn adding_two_videos_keeps_separate_instruments_and_layers() {
         let mut song = Song::blank();

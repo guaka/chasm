@@ -55,17 +55,32 @@ fn parse(data: &[u8], max_seconds: u32) -> Result<Vec<Item>> {
 }
 
 pub(super) fn request(url: &str, params: &[(&str, &str)], limit: usize) -> Result<Vec<u8>> {
+    get(url, params, limit, false)
+}
+
+/// Request a bounded prefix. Some hosts ignore Range and send the whole file.
+pub(super) fn prefix(url: &str, limit: usize) -> Result<Vec<u8>> {
+    get(url, &[], limit, true)
+}
+
+fn get(url: &str, params: &[(&str, &str)], limit: usize, partial: bool) -> Result<Vec<u8>> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(async {
-            let reply = Client::builder()
+            let mut req = Client::builder()
                 .user_agent("ChasmNative/0.5 (+https://github.com/guaka/chasm)")
                 .https_only(true)
                 .timeout(Duration::from_secs(30))
                 .build()?
                 .get(url)
-                .query(params)
+                .query(params);
+            if partial {
+                req = req
+                    .header(reqwest::header::RANGE, format!("bytes=0-{}", limit - 1))
+                    .timeout(Duration::from_secs(10));
+            }
+            let reply = req
                 .send()
                 .await
                 .context("Cannot connect to sample provider")?;
@@ -74,11 +89,15 @@ pub(super) fn request(url: &str, params: &[(&str, &str)], limit: usize) -> Resul
             }
             let mut reply = reply.error_for_status()?;
             ensure!(
-                reply.content_length().unwrap_or_default() <= limit as u64,
+                partial || reply.content_length().unwrap_or_default() <= limit as u64,
                 "File too large"
             );
             let mut data = vec![];
             while let Some(chunk) = reply.chunk().await? {
+                if partial && chunk.len() >= limit - data.len() {
+                    data.extend_from_slice(&chunk[..limit - data.len()]);
+                    break;
+                }
                 ensure!(data.len() + chunk.len() <= limit, "File too large");
                 data.extend_from_slice(&chunk);
             }
