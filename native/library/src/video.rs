@@ -1,5 +1,6 @@
-//! Wikimedia Commons search and audiovisual instruments. Once cached or saved,
+//! Commons and Internet Archive search and audiovisual instruments. Once cached or saved,
 //! the fixed-size raw frames are playable offline without an FFmpeg installation.
+mod archive;
 use super::{digest, put_asset, read, write_atomic};
 use crate::openverse::{download, request};
 use anyhow::{Context, Result, ensure};
@@ -117,6 +118,56 @@ fn parse(data: &[u8]) -> Result<(Vec<Clip>, bool)> {
     }
     clips.sort_by(|a, b| a.seconds.total_cmp(&b.seconds));
     Ok((clips, body["continue"]["gsroffset"].is_number()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Source {
+    Auto,
+    Commons,
+    Archive,
+}
+
+impl Source {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Commons => "Wikimedia Commons",
+            Self::Archive => "Internet Archive",
+        }
+    }
+
+    pub fn search(self, query: &str, page: u32) -> Result<(Self, Vec<Clip>, bool)> {
+        ensure!(!query.trim().is_empty(), "Enter a search term");
+        self.resolve(|provider| match provider {
+            Self::Commons => search(query, page),
+            Self::Archive => archive::search(query, page),
+            Self::Auto => unreachable!(),
+        })
+    }
+
+    fn resolve(
+        self,
+        lookup: impl Fn(Self) -> Result<(Vec<Clip>, bool)>,
+    ) -> Result<(Self, Vec<Clip>, bool)> {
+        if self != Self::Auto {
+            let (clips, more) = lookup(self)?;
+            return Ok((self, clips, more));
+        }
+        let first = match lookup(Self::Commons) {
+            Ok((clips, more)) if !clips.is_empty() => return Ok((Self::Commons, clips, more)),
+            other => other,
+        };
+        match lookup(Self::Archive) {
+            Ok((clips, false)) if clips.is_empty() && matches!(first, Ok((_, true))) => {
+                Ok((Self::Commons, clips, true))
+            }
+            Ok((clips, more)) => Ok((Self::Archive, clips, more)),
+            Err(archive) => match first {
+                Err(commons) => anyhow::bail!("{commons:#} · {archive:#}"),
+                Ok((clips, more)) => Ok((Self::Commons, clips, more)),
+            },
+        }
+    }
 }
 
 pub fn search(query: &str, page: u32) -> Result<(Vec<Clip>, bool)> {
@@ -259,7 +310,12 @@ pub fn load_clip(clip: &Clip) -> Result<(Video, Sample)> {
 
 fn remote(clip: &Clip) -> Result<Decoded> {
     let mut file = tempfile::NamedTempFile::new()?;
-    file.write_all(&download(&clip.url)?)?;
+    let url = if clip.url.starts_with("https://archive.org/metadata/") {
+        archive::media_url(clip, &request(&clip.url, &[], 4 * 1024 * 1024)?)?
+    } else {
+        clip.url.clone()
+    };
+    file.write_all(&download(&url)?)?;
     decode(file.path())
 }
 
@@ -355,8 +411,10 @@ fn load_in(
         license: clip.license.clone(),
         source: if clip.page.is_empty() {
             "Local"
+        } else if clip.page.starts_with("https://archive.org/details/") {
+            Source::Archive.name()
         } else {
-            "Wikimedia Commons"
+            Source::Commons.name()
         }
         .into(),
         url: clip.page.clone(),

@@ -1,14 +1,16 @@
 use super::*;
-use library::video::{self, Clip, FPS, FRAME, HEIGHT, WIDTH};
+use library::video::{self, Clip, FPS, FRAME, HEIGHT, Source, WIDTH};
 
 enum ResultData {
-    List(Vec<Clip>, bool, u32),
+    List(Source, Vec<Clip>, bool, u32),
     Loaded(Box<(Video, Sample)>),
 }
 
 pub struct Deck {
     query: String,
     searched: String,
+    source: Source,
+    provider: Option<Source>,
     page: u32,
     more: bool,
     results: Vec<Clip>,
@@ -94,6 +96,8 @@ impl Default for Deck {
         Self {
             query: "waves".into(),
             searched: String::new(),
+            source: Source::Auto,
+            provider: None,
             page: 0,
             more: false,
             results: vec![],
@@ -106,6 +110,13 @@ impl Default for Deck {
     }
 }
 impl Deck {
+    fn reset_search(&mut self) {
+        self.results.clear();
+        self.provider = None;
+        self.page = 0;
+        self.more = false;
+    }
+
     fn run(&mut self, work: impl FnOnce() -> anyhow::Result<ResultData> + Send + 'static) {
         let (tx, rx) = mpsc::channel();
         self.job = Some(rx);
@@ -123,14 +134,15 @@ impl Deck {
         self.job = None;
         match result {
             Err(e) => self.message = format!("{e:#}"),
-            Ok(ResultData::List(list, more, page)) => {
+            Ok(ResultData::List(provider, list, more, page)) => {
+                self.provider = Some(provider);
                 self.page = page;
                 self.more = more;
                 self.results = list;
                 self.message = if self.results.is_empty() {
                     "No matching CC videos on this page.".into()
                 } else {
-                    "Shortest first  ·  First 6s".into()
+                    "CC0, CC BY or CC BY-SA  ·  First 6s".into()
                 };
             }
             Ok(ResultData::Loaded(media)) => {
@@ -158,15 +170,38 @@ impl Deck {
                 self.run(move || Ok(ResultData::Loaded(Box::new(video::load_local(&path)?))));
             }
         });
-        label(ui, "Wikimedia Commons   /   video");
         let mut request = None;
         ui.add_enabled_ui(self.job.is_none(), |ui| {
+            let previous = self.source;
             ui.horizontal(|ui| {
-                let query = ui.add(TextEdit::singleline(&mut self.query).desired_width(183.));
+                label(ui, "Source");
+                ComboBox::from_id_salt("video source")
+                    .width(176.)
+                    .selected_text(self.source.name())
+                    .show_ui(ui, |ui| {
+                        for source in [Source::Auto, Source::Commons, Source::Archive] {
+                            ui.selectable_value(&mut self.source, source, source.name());
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "Auto tries Internet Archive if Commons fails or finds no usable clips.",
+                    );
+            });
+            if previous != self.source {
+                self.reset_search();
+                self.message = "CC0, CC BY and CC BY-SA  ·  Up to 6s".into();
+            }
+            ui.horizontal(|ui| {
+                let query = ui.add(
+                    TextEdit::singleline(&mut self.query)
+                        .desired_width((ui.available_width() - 86.).max(60.)),
+                );
                 if accent(ui, "Search")
                     || query.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
                 {
                     self.searched = self.query.clone();
+                    self.reset_search();
                     request = Some(0);
                 }
             });
@@ -185,16 +220,24 @@ impl Deck {
         });
         if let Some(page) = request {
             let term = self.searched.clone();
+            // Page through the provider that answered, even if Commons recovers.
+            let source = self.provider.unwrap_or(self.source);
             self.message = "Searching…".into();
             self.run(move || {
-                let (list, more) = video::search(&term, page)?;
-                Ok(ResultData::List(list, more, page))
+                let (provider, list, more) = source.search(&term, page)?;
+                Ok(ResultData::List(provider, list, more, page))
             });
+        }
+        if let Some(provider) = self.provider {
+            ui.colored_label(
+                AQUA,
+                format!("{}  ·  {}", provider.name(), self.results.len()),
+            );
         }
         label(ui, &self.message);
         let mut pick = None;
         ScrollArea::vertical()
-            .id_salt(("videos", self.page))
+            .id_salt(("videos", self.provider, &self.searched, self.page))
             .show(ui, |ui| {
                 for clip in &self.results {
                     ui.separator();
@@ -218,7 +261,9 @@ impl Deck {
                         pick = Some(clip.clone());
                     }
                     ui.horizontal(|ui| {
-                        label(ui, format!("{:.1}s", clip.seconds));
+                        if clip.seconds > 0. {
+                            label(ui, format!("{:.1}s", clip.seconds));
+                        }
                         ui.hyperlink_to(&clip.license, &clip.license_url);
                         ui.hyperlink_to("Source ↗", &clip.page);
                     });
