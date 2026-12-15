@@ -125,7 +125,13 @@ The browser accepts WAV, FLAC, MP3 and Ogg Vorbis. Samples decode to mono. [Open
 
 **Save** writes version 1 JSON with relative paths and copies referenced audio to a sibling `samples/` directory. Video clips use a sibling `videos/` folder with a 512 MiB limit on unique decoded video frames. Move the JSON and both asset folders together. Source, title, creator, format, license and link travel with the sample. Limits include 64 MiB per file, 16 million decoded mono frames per sample and 512 MiB of unique decoded project audio.
 
-**Open** also reads the browser project's compact JSON songs in [idm-songs](../idm-songs). It imports rows, notes, velocity, tempo, order repeats and numeric controller commands. Web-specific synths and drums map approximately to native presets. Save imported work to a new file to keep the original web version. The native editor supports 16 tracks with up to four voices each, 256 patterns, 256 rows per pattern and 4,096 order positions. IT modules, plugin hosting and free-form graph editing are outside this release.
+**Open** also reads the browser project's compact JSON songs in [idm-songs](../idm-songs). It imports rows, notes, velocity, tempo, order repeats and numeric controller commands. Web-specific synths and drums map approximately to native presets. Save imported work to a new file to keep the original web version. New projects start with 16 tracks. The editor supports up to 64 tracks with four voices each, 256 patterns, 256 rows per pattern and 4,096 order positions.
+
+### Importing Impulse Tracker modules
+
+Press **Cmd+O** and select an **.it** file. Chasm opens it in Song mode. Press **Space** to play. **Save** creates a Chasm JSON project with the extracted samples in its own samples folder. The original module stays unchanged.
+
+Import reads packed patterns, order repeats, instrument keyboard maps, channel levels and pans, sample loops, uncompressed PCM and IT214/IT215 samples. Stereo samples mix down to mono. Each mapped sample becomes a sampler instrument. Playback supports Axx speed, absolute Txx tempo and Qxy retrigger. Other IT effects, MIDI macros, instrument envelopes, sustain loops and new-note actions are not emulated. Note cut and fade use note-off. Instrument memory is resolved on the first visit to a repeated pattern. Chasm does not export IT files.
 
 ## Engine and verification
 

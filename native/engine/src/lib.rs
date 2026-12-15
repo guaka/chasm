@@ -6,7 +6,7 @@ mod effects;
 mod import;
 use effects::TrackClock;
 pub use effects::{LOCAL_LOOP, RETRIG};
-pub const MAX_TRACKS: usize = 16;
+pub const MAX_TRACKS: usize = 64;
 pub const OFF: u8 = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -87,11 +87,50 @@ pub struct Pattern {
     #[serde(default)]
     pub master_rows: Option<usize>,
     /// Zero follows the master. Longer lanes extend storage, not the song.
-    #[serde(default)]
+    #[serde(
+        default = "zero_lengths",
+        serialize_with = "write_channels",
+        deserialize_with = "read_lengths"
+    )]
     pub track_lengths: [u16; MAX_TRACKS],
-    #[serde(default = "single_columns")]
+    #[serde(
+        default = "single_columns",
+        serialize_with = "write_channels",
+        deserialize_with = "read_columns"
+    )]
     pub note_columns: [u8; MAX_TRACKS],
     pub rows: Vec<Vec<Cell>>,
+}
+// Chasm 0.5 originally saved 16 entries. Expand those arrays on read.
+fn write_channels<T: Serialize, S: serde::Serializer>(
+    values: &[T; MAX_TRACKS],
+    s: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    values.as_slice().serialize(s)
+}
+fn zero_lengths() -> [u16; MAX_TRACKS] {
+    [0; MAX_TRACKS]
+}
+fn read_lengths<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<[u16; MAX_TRACKS], D::Error> {
+    read_channels(d, zero_lengths())
+}
+fn read_columns<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<[u8; MAX_TRACKS], D::Error> {
+    read_channels(d, single_columns())
+}
+fn read_channels<'de, T: Copy + Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+    mut values: [T; MAX_TRACKS],
+) -> std::result::Result<[T; MAX_TRACKS], D::Error> {
+    let data = Vec::<T>::deserialize(d)?;
+    if !matches!(data.len(), 16 | MAX_TRACKS) {
+        return Err(serde::de::Error::custom("Invalid channel array length"));
+    }
+    values[..data.len()].copy_from_slice(&data);
+    Ok(values)
 }
 fn single_columns() -> [u8; MAX_TRACKS] {
     [1; MAX_TRACKS]
@@ -345,6 +384,8 @@ pub struct Instrument {
     pub program: u8,
     pub reverse: bool,
     pub looping: bool,
+    #[serde(default)]
+    pub loop_from: usize,
     pub start: f32,
     pub end: f32,
     pub pitch: f32,
@@ -382,6 +423,7 @@ impl Default for Instrument {
             program: 128,
             reverse: false,
             looping: false,
+            loop_from: 0,
             start: 0.,
             end: 1.,
             pitch: 0.,
@@ -478,7 +520,7 @@ impl Song {
             master_scene: 0,
             returns: TimeFx::default(),
             midi_clock: true,
-            patterns: vec![Pattern::new(32, MAX_TRACKS)],
+            patterns: vec![Pattern::new(32, 16)],
             order: vec![0],
             tracks,
             instruments,
@@ -623,7 +665,7 @@ impl Default for Song {
             params: TimeFx::default(),
         });
         for section in 0..2 {
-            let mut p = Pattern::new(32, MAX_TRACKS);
+            let mut p = Pattern::new(32, s.tracks.len());
             for (r, row) in p.rows.iter_mut().enumerate() {
                 if r % 4 == 0 || r == 27 {
                     row[0].note = Some(36)
@@ -683,6 +725,8 @@ pub struct Transport {
     tick: u8,
     phase: f64,
     first: bool,
+    tempo: Option<f64>,
+    speed: Option<u8>,
     tracks: [TrackClock; MAX_TRACKS],
     last_pattern: Option<usize>,
     queued: Option<usize>,
@@ -697,6 +741,8 @@ impl Transport {
             tick: 0,
             phase: 0.,
             first: true,
+            tempo: None,
+            speed: None,
             tracks: [TrackClock::default(); MAX_TRACKS],
             last_pattern: None,
             queued: None,
@@ -713,18 +759,21 @@ impl Transport {
             .then_some(self.order)
     }
 
+    pub fn tempo(&self, s: &Song) -> f64 {
+        self.tempo.unwrap_or(s.bpm)
+    }
+
     /// Phase in BPM-samples preserves fractional ticks across live tempo edits.
     pub fn advance(&mut self, s: &Song, rate: u32) -> Option<Tick> {
         let threshold = rate as f64 * 2.5;
         if !self.first && self.phase < threshold {
-            self.phase += s.bpm;
+            self.phase += self.tempo(s);
             return None;
         }
         if !self.first {
             self.phase -= threshold;
         }
         self.first = false;
-        self.phase += s.bpm;
         self.order %= s.order.len();
         let mut pattern = self
             .pattern
@@ -732,7 +781,7 @@ impl Transport {
             .unwrap_or(s.order[self.order])
             .min(s.patterns.len() - 1);
         let mut wrapped = false;
-        if self.tick >= s.ticks {
+        if self.tick >= self.speed.unwrap_or(s.ticks) {
             self.tick = 0;
             self.row += 1;
         }
@@ -779,8 +828,17 @@ impl Transport {
             // A live resize may remove the current row between two ticks.
             let r = clock.row.min(p.rows.len() - 1);
             track_rows[ch] = r as u8;
-            retriggers[ch] = clock.tick(p.rows[r][ch], self.tick == 0);
+            let cell = p.rows[r][ch];
+            if self.tick == 0 {
+                match cell.fx {
+                    b'A' if cell.value != 0 => self.speed = Some(cell.value),
+                    b'T' if cell.value >= 32 => self.tempo = Some(f64::from(cell.value)),
+                    _ => {}
+                }
+            }
+            retriggers[ch] = clock.tick(cell, self.tick == 0);
         }
+        self.phase += self.tempo(s);
         self.last_pattern = Some(pattern);
         let t = Tick {
             track_rows,

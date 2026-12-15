@@ -35,18 +35,18 @@ enum Command {
 struct Metrics {
     scope: [[AtomicU32; 16]; 16],
     scope_end: AtomicUsize,
-    track_scope: [[[AtomicU32; 16]; 16]; engine::MAX_TRACKS],
+    track_scope: Vec<[[AtomicU32; 16]; 16]>,
     beats: AtomicU32,
     position: AtomicUsize,
     order: AtomicUsize,
     video: AtomicUsize,
     audition_video: AtomicUsize,
-    track_video: [AtomicUsize; engine::MAX_TRACKS],
+    track_video: Vec<AtomicUsize>,
     preview: AtomicUsize,
-    rows: [AtomicUsize; engine::MAX_TRACKS],
+    rows: Vec<AtomicUsize>,
     peak: AtomicU32,
     reduction: [AtomicU32; 4],
-    tracks: [AtomicU32; engine::MAX_TRACKS],
+    tracks: Vec<AtomicU32>,
     errors: AtomicUsize,
 }
 
@@ -74,7 +74,21 @@ impl Runtime {
     fn new(song: Song, rate: u32) -> (Self, Player) {
         let (tx, commands) = RingBuffer::new(32);
         let (retired, rx) = RingBuffer::new(32);
-        let metrics = Arc::new(Metrics::default());
+        let metrics = Arc::new(Metrics {
+            track_scope: (0..engine::MAX_TRACKS)
+                .map(|_| Default::default())
+                .collect(),
+            track_video: (0..engine::MAX_TRACKS)
+                .map(|_| Default::default())
+                .collect(),
+            rows: (0..engine::MAX_TRACKS)
+                .map(|_| Default::default())
+                .collect(),
+            tracks: (0..engine::MAX_TRACKS)
+                .map(|_| Default::default())
+                .collect(),
+            ..Default::default()
+        });
         let mut midi = midi::Sink::new();
         midi.update(&song);
         (
@@ -180,8 +194,8 @@ impl Runtime {
     }
 
     fn advance(&mut self, frame: usize) {
-        if self.transport.is_some() {
-            self.beats += self.song.bpm / (60. * self.rate as f64);
+        if let Some(transport) = &self.transport {
+            self.beats += transport.tempo(&self.song) / (60. * self.rate as f64);
         }
         if self.gate > 0 {
             self.gate -= 1;

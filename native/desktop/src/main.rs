@@ -237,7 +237,31 @@ impl App {
             Err(e) => self.status = format!("{e:#}"),
             Ok(Completed::Loaded(song, path, revision)) => {
                 if self.revision == revision {
-                    self.replace(*song, Some(path));
+                    if library::is_it(&path) {
+                        self.replace(*song, None);
+                        self.pattern = self.song.order[0];
+                        self.reset_pattern_cursor();
+                        self.song_mode = true;
+                        self.follow = true;
+                        self.dirty = true;
+                        let warning = if self
+                            .song
+                            .instruments
+                            .iter()
+                            .any(|i| i.name.starts_with("[partial]"))
+                        {
+                            "Damaged audio · affected samples marked [partial] · "
+                        } else {
+                            ""
+                        };
+                        self.status = format!(
+                            "{warning}Imported {} · {} tracks · IT effects and envelopes are approximate · Save as JSON",
+                            path.file_name().unwrap_or_default().to_string_lossy(),
+                            self.song.tracks.len()
+                        );
+                    } else {
+                        self.replace(*song, Some(path));
+                    }
                 } else {
                     self.status =
                         "Open cancelled because you edited the project during loading".into();
@@ -305,7 +329,10 @@ impl App {
             "New" => self.replace(Song::blank(), None),
 
             "Open" => {
-                if let Some(path) = dialog.add_filter("Chasm", &["json"]).pick_file() {
+                if let Some(path) = dialog
+                    .add_filter("Chasm and Impulse Tracker", &["json", "it", "IT"])
+                    .pick_file()
+                {
                     let revision = self.revision;
                     self.job("Opening project", move || {
                         Ok(Completed::Loaded(

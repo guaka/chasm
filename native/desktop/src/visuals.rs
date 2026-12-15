@@ -68,12 +68,22 @@ fn set_graphics(song: &mut Song, track: usize, source: Option<LayerSource>) {
     }
 }
 
-#[derive(Default)]
 pub struct Stage {
     pictures: [video::Picture; MAX_TRACKS],
     glitches: [glitch::Glitch; MAX_TRACKS],
     pub(super) selected: Option<usize>,
     hide_layers: bool,
+}
+
+impl Default for Stage {
+    fn default() -> Self {
+        Self {
+            pictures: std::array::from_fn(|_| video::Picture::default()),
+            glitches: std::array::from_fn(|_| glitch::Glitch::default()),
+            selected: None,
+            hide_layers: false,
+        }
+    }
 }
 
 fn layer_rect(canvas: Rect, layer: &VideoLayer) -> Rect {

@@ -299,12 +299,17 @@ impl Voice {
             self.instrument = None;
             return 0.;
         }
-        self.sample_pos %= len as f64;
+        // Play the attack once, then wrap only the loop region.
+        let repeat = inst.loop_from.saturating_sub(start).min(len - 1);
+        if self.sample_pos >= len as f64 {
+            self.sample_pos =
+                repeat as f64 + (self.sample_pos - len as f64) % (len - repeat) as f64;
+        }
         let p = self.sample_pos as usize;
         let next = if p + 1 < len {
             p + 1
         } else if inst.looping {
-            0
+            repeat
         } else {
             p
         };
@@ -682,4 +687,19 @@ mod sampler_tests {
         assert!(wet[0] > wet[1] * 100.);
         assert!(wet[1] < dry[1] * 0.01);
     }
+}
+
+#[test]
+fn sample_attack_is_not_replayed_when_the_loop_wraps() {
+    let mut i = Instrument::preset(Kind::Sampler);
+    i.loop_from = 2;
+    i.looping = true;
+    i.sample = Some(engine::Sample {
+        rate: 48000,
+        pcm: vec![0.1, 0.2, 0.3, 0.4].into(),
+        ..Default::default()
+    });
+    let mut voice = Voice::new(48000);
+    let values: [f32; 8] = std::array::from_fn(|_| voice.sample(&i, 1.));
+    assert_eq!(values, [0.1, 0.2, 0.3, 0.4, 0.3, 0.4, 0.3, 0.4]);
 }

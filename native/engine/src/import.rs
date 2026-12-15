@@ -79,9 +79,9 @@ fn legacy(v: &Value) -> Result<Song> {
             .or(v["patternLength"].as_u64())
             .unwrap_or(64) as usize;
         ensure!((1..=256).contains(&len), "Invalid pattern length");
-        let mut pat = Pattern::new(len, MAX_TRACKS);
+        let mut pat = Pattern::new(len, s.tracks.len());
         let channels = p["channels"].as_array().context("Missing channels")?;
-        ensure!(channels.len() <= MAX_TRACKS, "More than 16 channels");
+        ensure!(channels.len() <= s.tracks.len(), "More than 16 channels");
         for (ch, channel) in channels.iter().enumerate() {
             let kit = matches!(
                 v["trackInstruments"][ch.to_string()].as_str(),
@@ -236,4 +236,32 @@ fn depth_defaults_and_round_trips() {
     );
     song.scene_depth = 1.1;
     assert!(song.validate().is_err());
+}
+
+#[test]
+fn old_track_arrays_restore_and_it_timing_runs_on_sample_clock() -> Result<()> {
+    let mut json = serde_json::to_value(Song::blank())?;
+    for key in ["track_lengths", "note_columns"] {
+        json["patterns"][0][key]
+            .as_array_mut()
+            .unwrap()
+            .truncate(16);
+    }
+    let mut song = Song::from_value(json)?;
+    assert_eq!(song.tracks.len(), 16);
+    assert_eq!(song.patterns[0].note_columns, [1; MAX_TRACKS]);
+    let row = &mut song.patterns[0].rows[0];
+    row[0].fx = b'A';
+    row[0].value = 3;
+    row[1].fx = b'T';
+    row[1].value = 100;
+    let mut transport = Transport::new(None);
+    let events: Vec<_> = (0..=3600)
+        .filter_map(|n| transport.advance(&song, 48000).map(|t| (n, t.row, t.tick)))
+        .collect();
+    assert_eq!(
+        events,
+        [(0, 0, 0), (1200, 0, 1), (2400, 0, 2), (3600, 1, 0)]
+    );
+    Ok(())
 }

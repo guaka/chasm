@@ -1,5 +1,6 @@
 //! Blocking library operations. Call from the desktop's background workers.
 mod decode;
+mod it;
 mod openverse;
 pub mod video;
 pub use openverse::search;
@@ -201,6 +202,10 @@ fn is_asset(name: &str) -> bool {
 
 /// Save media before replacing the JSON so failed saves preserve the previous project.
 pub fn save(path: &Path, song: &Song) -> Result<()> {
+    ensure!(
+        !is_it(path),
+        "Save imported modules as a Chasm JSON project"
+    );
     write_atomic(path, &serde_json::to_vec(&portable_song(path, song)?)?)
 }
 
@@ -240,8 +245,19 @@ fn portable_song(path: &Path, song: &Song) -> Result<Song> {
     Ok(portable)
 }
 
+pub fn is_it(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("it"))
+}
+
 pub fn load(path: &Path) -> Result<Song> {
     let json = read(path)?;
+    if is_it(path) {
+        let cache = dirs::data_local_dir()
+            .context("No app data directory")?
+            .join("Chasm/cache");
+        return it::import(&json, &cache);
+    }
     let song = Song::from_json(std::str::from_utf8(&json)?)?;
     hydrate(path, song)
 }
