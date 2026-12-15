@@ -2,10 +2,12 @@ use engine::{Cell, Instrument, Kind};
 use fundsp::hacker32::{An, LowpassMode, Svf, U1, WaveSynth, lowpass, saw, square};
 use fundsp::hacker32::{BandpassMode, bandpass};
 use std::f32::consts::TAU;
+mod it;
+mod machines;
+mod sample;
 
 // Video clips use 20 fps RGB and a 48 kHz source timebase, including
 // silent clips attached to drums, MIDI and other independently gated sounds.
-const FRAME_BYTES: usize = 512 * 288 * 3;
 const FRAME_SAMPLES: usize = 48000 / 20;
 
 #[derive(Default)]
@@ -37,7 +39,12 @@ impl VideoClock {
         let inst = bank
             .get(self.instrument)
             .filter(|i| i.kind == Kind::Video)?;
-        let frames = inst.video.as_ref()?.pixels.len() / FRAME_BYTES;
+        // The camera runs on the UI side. Only carry its note gate here.
+        if inst.camera.is_some() {
+            self.age += 1;
+            return Some(0.);
+        }
+        let frames = inst.video.as_ref()?.frames();
         let start = usize::from(inst.video_start) * FRAME_SAMPLES;
         let end = if inst.video_end == 0 {
             frames
@@ -124,6 +131,7 @@ impl EdgeFade {
 // One independently gated voice per note slot. FunDSP prepares its band-limited
 // wavetables here, before the device stream starts.
 pub(crate) struct Voice {
+    pub(crate) it: it::Playback,
     pub instrument: Option<usize>,
     saw: An<WaveSynth<U1>>,
     square: An<WaveSynth<U1>>,
@@ -133,15 +141,20 @@ pub(crate) struct Voice {
     release: Option<(u64, f32, f32)>,
     filter_level: f32,
     amplitude: f32,
-    note: f32,
-    velocity: f32,
+    pub(crate) note: f32,
+    pub(crate) velocity: f32,
     accent: f32,
     sample_pos: f64,
+    backwards: bool,
     edge: EdgeFade,
     video: Option<VideoClock>,
     pitch_hz: f32,
+    phases: [f32; 2],
+    acid_pole: f32,
     noise: u32,
     drum_phase: f32,
+    kit_hit: Option<engine::Drum>,
+    pub(super) drum_mix: Option<engine::DrumParams>,
     hz: f32,
 }
 
@@ -158,6 +171,7 @@ impl Voice {
             band.set_sample_rate(rate as f64);
         }
         Self {
+            it: it::Playback::default(),
             drum_bands,
             saw,
             square,
@@ -171,11 +185,16 @@ impl Voice {
             velocity: 0.,
             accent: 0.,
             sample_pos: 0.,
+            backwards: false,
             edge: EdgeFade::default(),
             video: None,
             pitch_hz: 0.,
+            phases: [0.; 2],
+            acid_pole: 0.,
             noise: 0x12ab34cd,
             drum_phase: 0.,
+            kit_hit: None,
+            drum_mix: None,
             hz: rate as f32,
         }
     }
@@ -214,6 +233,7 @@ impl Voice {
         if matches!(inst.kind, Kind::Sampler | Kind::Video) {
             // Schism rewinds the sample without resetting instrument envelopes.
             self.sample_pos = 0.;
+            self.backwards = false;
         } else {
             self.start(
                 Cell {
@@ -231,11 +251,14 @@ impl Voice {
         let slide =
             cell.fx == 5 && inst.kind == Kind::Acid && self.instrument == Some(cell.instrument);
         self.instrument = (inst.kind != Kind::Midi).then_some(cell.instrument);
-        self.video = (inst.kind == Kind::Video && inst.video.is_some()).then_some(VideoClock {
-            instrument: cell.instrument,
-            ..Default::default()
-        });
+        self.video = (inst.kind == Kind::Video && (inst.video.is_some() || inst.camera.is_some()))
+            .then_some(VideoClock {
+                instrument: cell.instrument,
+                ..Default::default()
+            });
+        self.it = it::Playback::new(inst);
         self.note = f32::from(cell.note.unwrap_or(60));
+        self.kit_hit = inst.kind.mapped_drum(self.note as u8);
         self.velocity = f32::from(cell.volume) / 127.;
         self.accent = if cell.fx == 6 {
             f32::from(cell.value).max(64.) / 255.
@@ -248,7 +271,10 @@ impl Voice {
             self.amplitude = 0.;
             self.filter_level = 0.;
             self.sample_pos = 0.;
+            self.backwards = false;
             self.pitch_hz = 0.;
+            self.phases = [0.; 2];
+            self.acid_pole = 0.;
             self.drum_phase = 0.;
             self.saw.reset();
             self.square.reset();
@@ -287,39 +313,6 @@ impl Voice {
             .map(|v| (v.age, v.instrument, v.position))
     }
 
-    fn sample(&mut self, inst: &Instrument, ratio: f32) -> f32 {
-        let Some(s) = &inst.sample else {
-            self.instrument = None;
-            return 0.;
-        };
-        let start = (s.pcm.len() as f32 * inst.start) as usize;
-        let end = ((s.pcm.len() as f32 * inst.end) as usize).min(s.pcm.len());
-        let len = end.saturating_sub(start);
-        if len == 0 || (!inst.looping && self.sample_pos >= len as f64) {
-            self.instrument = None;
-            return 0.;
-        }
-        // Play the attack once, then wrap only the loop region.
-        let repeat = inst.loop_from.saturating_sub(start).min(len - 1);
-        if self.sample_pos >= len as f64 {
-            self.sample_pos =
-                repeat as f64 + (self.sample_pos - len as f64) % (len - repeat) as f64;
-        }
-        let p = self.sample_pos as usize;
-        let next = if p + 1 < len {
-            p + 1
-        } else if inst.looping {
-            repeat
-        } else {
-            p
-        };
-        let index = |i| if inst.reverse { end - 1 - i } else { start + i };
-        let sample = s.pcm[index(p)];
-        let value = sample + self.sample_pos.fract() as f32 * (s.pcm[index(next)] - sample);
-        self.sample_pos += f64::from(ratio) * f64::from(s.rate) / f64::from(self.hz);
-        value
-    }
-
     // Keep tonal pitches exact until close to Nyquist. Compress the upper
     // partials of noisy percussion earlier so their bands still move at C-8.
     fn drum_frequency(&self, frequency: f32, knee: f32) -> f32 {
@@ -346,7 +339,7 @@ impl Voice {
         self.drum_bands[index].tick(&[noise, center, q].into())[0] * gain
     }
 
-    fn drum(&mut self, kind: Kind, t: f32, ratio: f32) -> f32 {
+    fn drum(&mut self, inst: &Instrument, t: f32, ratio: f32) -> f32 {
         self.noise ^= self.noise << 13;
         self.noise ^= self.noise >> 17;
         self.noise ^= self.noise << 5;
@@ -354,11 +347,21 @@ impl Voice {
         // C-2 is the reference pitch. Keep decay and clap timing in real
         // seconds so even very high notes retain a full transient and body.
         let tune = 4. * ratio;
+        if matches!(inst.kind, Kind::Kit808 | Kind::Kit909) {
+            let Some(drum) = self.kit_hit else {
+                self.instrument = None;
+                return 0.;
+            };
+            return self.machine(inst, drum, t, ratio, noise);
+        }
+        if let Kind::Drum808(piece) | Kind::Drum909(piece) = inst.kind {
+            return self.machine(inst, piece, t, tune, noise);
+        }
         if t > 1. {
             self.instrument = None;
             return 0.;
         }
-        match kind {
+        match inst.kind {
             Kind::Kick => {
                 let tone = self.drum_tone((49. + 182.4 * (-57. * t).exp()) * tune);
                 tone * (-7. * t).exp() + noise * 0.15 * (-680. * t).exp()
@@ -398,6 +401,54 @@ impl Voice {
         }
     }
 
+    fn acid(&mut self, inst: &Instrument, t: f32) -> f32 {
+        let saw = self.saw.filter_mono(self.pitch_hz);
+        let square = self.square.filter_mono(self.pitch_hz);
+        let wave = saw + inst.square_mix * (square - saw);
+        // A short accent opens the filter faster than the main cutoff sweep.
+        let bite = self.accent * (-18. * t).exp();
+        let sweep = 0.35 + (2.5 + 3. * bite) * (-9. * t).exp();
+        let input = (wave * (1. + 2.8 * inst.drive + bite)).tanh();
+        let filtered = self.lowpass(input, t, inst, sweep);
+        // Third pole after the resonant pair rounds off the driven high end.
+        let cutoff = inst.cutoff * sweep * (inst.filter_env.depth * self.filter_level).exp2();
+        let g = 1. - (-TAU * (1.6 * cutoff).clamp(40., self.hz * 0.45) / self.hz).exp();
+        self.acid_pole += g * (filtered - self.acid_pole);
+        (self.acid_pole * (1. + 1.9 * inst.drive)).tanh() * 0.85
+    }
+
+    fn keys(&mut self, inst: &Instrument, t: f32) -> f32 {
+        let bell = inst.kind == Kind::Glass;
+        let step = self.pitch_hz / self.hz;
+        let ratio = if bell { 3.514 } else { 2. };
+        self.phases[0] = (self.phases[0] + step).fract();
+        self.phases[1] = (self.phases[1] + step * ratio).fract();
+        let phase = TAU * self.phases[0];
+        let modulator = (TAU * self.phases[1]).sin();
+        // Fade upper partials out before they fold back on high notes.
+        let headroom = (1. - step * (1. + 2. * ratio) / 0.48).max(0.);
+        let strike = inst.brightness * self.velocity * headroom;
+        let raw = if bell {
+            let shimmer = strike * (-1.6 * t).exp();
+            (phase + shimmer * modulator).sin() + 0.6 * shimmer * modulator
+        } else {
+            let bark = strike * (0.18 + 1.7 * (-12. * t).exp());
+            (phase + bark * modulator).sin() + 0.32 * strike * (-4. * t).exp() * modulator
+        };
+        self.lowpass(raw * 0.8, t, inst, 1.)
+    }
+
+    fn strings(&mut self, inst: &Instrument, t: f32) -> f32 {
+        let vibrato = inst.lfo * (TAU * 5.2 * t).sin() * 0.012;
+        let spread = (inst.detune / 1200.).exp2();
+        let center = self.pitch_hz * (1. + vibrato);
+        let a = self.saw.filter_mono(center / spread);
+        let b = self.square.filter_mono(center * spread);
+        self.phases[0] = (self.phases[0] + self.pitch_hz / self.hz).fract();
+        let body = (TAU * self.phases[0]).sin();
+        self.lowpass(0.52 * a + 0.23 * b + 0.25 * body, t, inst, 1.)
+    }
+
     fn lowpass(&mut self, sig: f32, t: f32, inst: &Instrument, modulation: f32) -> f32 {
         let e = &inst.filter_env;
         self.filter_level = self.envelope(t, e.attack, e.decay, e.sustain, e.release, true);
@@ -427,7 +478,8 @@ impl Voice {
             self.edge.begin(self.hz);
         }
         self.edge.video = video;
-        self.edge.pitched = matches!(kind,Some(k) if !matches!(k,Kind::Sampler|Kind::Midi|Kind::Kick|Kind::Snare|Kind::Clap|Kind::Hat));
+        self.edge.pitched =
+            kind.is_some_and(|k| !k.percussion() && !matches!(k, Kind::Sampler | Kind::Midi));
         self.edge.apply(output)
     }
 
@@ -444,8 +496,14 @@ impl Voice {
             return 0.;
         };
         let t = self.age as f32 / self.hz;
-        let ratio = ((self.note - 60. + inst.pitch) / 12.).exp2();
-        let drum = matches!(inst.kind, Kind::Kick | Kind::Snare | Kind::Hat | Kind::Clap);
+        self.drum_mix = self.kit_hit.map(|d| inst.drum_params(d));
+        let semitones = if let Some(params) = self.drum_mix {
+            inst.pitch + params.pitch
+        } else {
+            self.note - 60. + inst.pitch + self.it.pitch + self.it.transpose
+        };
+        let ratio = (semitones / 12.).exp2();
+        let drum = inst.kind.percussion();
         self.amplitude = if drum && self.release.is_none() {
             1.
         } else {
@@ -479,34 +537,107 @@ impl Voice {
                     dry
                 }
             }
-            Kind::Analog | Kind::Acid => {
+            Kind::Analog | Kind::Acid | Kind::Strings | Kind::Glass | Kind::Tines => {
                 let target = (261.62555 * ratio).min(self.hz * 0.42);
-                if self.pitch_hz == 0. || inst.kind == Kind::Analog {
+                if self.pitch_hz == 0. || inst.kind != Kind::Acid {
                     self.pitch_hz = target;
                 }
                 self.pitch_hz += (target - self.pitch_hz) * (32. / self.hz);
-                let a = self.saw.filter_mono(self.pitch_hz);
-                let (sig, env) = if inst.kind == Kind::Acid {
-                    (a, 0.35 + (2.5 + self.accent * 3.) * (-t * 8.).exp())
-                } else {
-                    let b = self
-                        .square
-                        .filter_mono(self.pitch_hz * (inst.detune / 1200.).exp2());
-                    (0.6 * a + 0.4 * b, 1. + inst.lfo * (TAU * 4. * t).sin())
-                };
-                self.lowpass(sig, t, inst, env)
+                match inst.kind {
+                    Kind::Acid => self.acid(inst, t),
+                    Kind::Tines | Kind::Glass => self.keys(inst, t),
+                    Kind::Strings => self.strings(inst, t),
+                    _ => {
+                        let a = self.saw.filter_mono(self.pitch_hz);
+                        let b = self
+                            .square
+                            .filter_mono(self.pitch_hz * (inst.detune / 1200.).exp2());
+                        self.lowpass(
+                            0.6 * a + 0.4 * b,
+                            t,
+                            inst,
+                            1. + inst.lfo * (TAU * 4. * t).sin(),
+                        )
+                    }
+                }
             }
             Kind::Midi => 0.,
-            other => self.drum(other, t, ratio),
+            _ => self.drum(inst, t, ratio),
         };
         self.age += 1;
-        raw * self.amplitude * self.velocity * (1. + self.accent)
+        let gain = inst.it.as_ref().map_or(1., |it| {
+            self.it.gain
+                * f32::from(it.sample_gain.min(64))
+                * f32::from(it.instrument_gain.min(128))
+                / 8192.
+        });
+        raw * self.amplitude * self.velocity * (1. + self.accent) * gain
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camera_gate_is_silent_and_stops_on_note_off() {
+        let mut i = Instrument::preset(Kind::Video);
+        i.camera = Some(engine::CameraMode::Notes);
+        let mut voice = Voice::new(48000);
+        voice.start(
+            Cell {
+                instrument: 0,
+                note: Some(60),
+                ..Default::default()
+            },
+            &i,
+        );
+        for _ in 0..4800 {
+            assert_eq!(voice.render(std::slice::from_ref(&i)), 0.);
+        }
+        assert_eq!(voice.video_frame(), Some((4800, 0, 0)));
+        voice.off();
+        assert_eq!(voice.video_frame(), None);
+    }
+
+    #[test]
+    fn melodic_presets_sound_respond_and_release() {
+        for kind in [Kind::Acid, Kind::Tines, Kind::Glass, Kind::Strings] {
+            let mut inst = Instrument::preset(kind);
+            let render = |i: &Instrument| {
+                let mut v = Voice::new(44100);
+                let bank = std::slice::from_ref(i);
+                v.start(
+                    Cell {
+                        note: Some(48),
+                        ..Cell::default()
+                    },
+                    i,
+                );
+                let samples: Vec<_> = (0..12000).map(|_| v.render(bank)).collect();
+                assert!(samples.iter().all(|x| x.is_finite() && x.abs() <= 1.));
+                assert!(samples.iter().any(|x| x.abs() > 0.1), "{kind:?}");
+                v.off();
+                for _ in 0..(i.release * 44100.) as usize + 3 {
+                    assert!(v.render(bank).is_finite());
+                }
+                assert!(!v.active());
+                samples
+            };
+            let original = render(&inst);
+            match kind {
+                Kind::Acid => inst.square_mix = 1.,
+                Kind::Strings => inst.detune = 25.,
+                _ => inst.brightness = 0.,
+            }
+            assert!(
+                original
+                    .iter()
+                    .zip(render(&inst))
+                    .any(|(a, b)| (a - b).abs() > 0.01)
+            );
+        }
+    }
 
     #[test]
     fn kick_and_snare_double_per_octave_above_the_old_limit() {

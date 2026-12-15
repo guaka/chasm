@@ -284,16 +284,35 @@ impl Runtime {
             if velocity == 0 {
                 continue;
             }
-            let Some(pad) = self
-                .live
-                .config
-                .pads
-                .iter()
-                .position(|r| matches(r) && r.track < self.song.tracks.len())
-            else {
+            let direct = self.live.config.drum_track.and_then(|track| {
+                if track >= self.song.tracks.len() {
+                    return None;
+                }
+                let kind = self.song.instruments.get(track)?.kind;
+                let drum = kind.mapped_drum(key)?;
+                Some((
+                    drum.slot(),
+                    PadRoute {
+                        channel: event.channel,
+                        key,
+                        track,
+                        instrument: track,
+                        note: key,
+                        gated: false,
+                    },
+                ))
+            });
+            let Some((pad, route)) = direct.or_else(|| {
+                self.live
+                    .config
+                    .pads
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .find(|(_, r)| matches(r) && r.track < self.song.tracks.len())
+            }) else {
                 continue;
             };
-            let route = self.live.config.pads[pad];
             self.release_pad(pad, event.time);
             let Some(inst) = self.song.instruments.get(route.instrument) else {
                 continue;
@@ -345,6 +364,36 @@ mod tests {
             instrument: track,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn full_kit_records_keys_outside_the_pad_bank() {
+        let mut song = Song::blank();
+        song.instruments[0] = Instrument::preset(Kind::Kit808);
+        let (mut rt, mut player) = Runtime::new(song, 48000);
+        let mut input = player.take_input().unwrap();
+        player.live_config(LiveConfig {
+            drum_track: Some(0),
+            armed: true,
+            ..Default::default()
+        });
+        input.send(event(InputMessage::On(75, 93)));
+        let mut out = [0f32; 1024];
+        rt.fill(&mut out, 1, Duration::ZERO);
+        assert!(out.iter().any(|v| v.abs() > 0.001));
+        assert!(matches!(player.live_event(), Some(LiveEvent::Raw(_))));
+        assert!(matches!(
+            player.live_event(),
+            Some(LiveEvent::Hit {
+                route: PadRoute {
+                    note: 75,
+                    gated: false,
+                    ..
+                },
+                velocity: 93,
+                ..
+            })
+        ));
     }
 
     #[test]

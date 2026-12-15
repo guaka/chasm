@@ -62,7 +62,7 @@ impl Song {
                 i.kind == kind
                     && match kind {
                         Kind::Sampler => i.sample.is_some(),
-                        Kind::Video => i.video.is_some(),
+                        Kind::Video => i.video.is_some() || i.camera.is_some(),
                         _ => true,
                     }
             })
@@ -72,6 +72,7 @@ impl Song {
 /// A complete copyable routing snapshot for the audio thread.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LiveConfig {
+    pub drum_track: Option<usize>,
     pub pads: [PadRoute; 16],
     pub armed: bool,
     pub forward: bool,

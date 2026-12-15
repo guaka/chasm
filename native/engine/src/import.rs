@@ -65,6 +65,8 @@ fn legacy(v: &Value) -> Result<Song> {
             .is_some_and(|a| a.iter().any(|x| x == i));
         let kind = match v["trackInstruments"][i.to_string()].as_str() {
             Some("303") => Kind::Acid,
+            Some("808") => Kind::Kit808,
+            Some("909") => Kind::Kit909,
             Some(_) => Kind::Analog,
             None => s.instruments[i].kind,
         };
@@ -83,10 +85,6 @@ fn legacy(v: &Value) -> Result<Song> {
         let channels = p["channels"].as_array().context("Missing channels")?;
         ensure!(channels.len() <= s.tracks.len(), "More than 16 channels");
         for (ch, channel) in channels.iter().enumerate() {
-            let kit = matches!(
-                v["trackInstruments"][ch.to_string()].as_str(),
-                Some("808" | "909")
-            );
             for (r, row) in pat.rows.iter_mut().enumerate() {
                 let step = if channel.is_array() {
                     &channel[r]
@@ -99,21 +97,6 @@ fn legacy(v: &Value) -> Result<Song> {
                 let c = &mut row[ch];
                 let field = |a: &str, b: &str| step[a].as_str().or(step[b].as_str()).unwrap_or("");
                 c.note = parse_note(field("n", "note"))?;
-                if kit && let Some(n @ 0..=127) = c.note {
-                    let k = match n {
-                        35 | 36 => Kind::Kick,
-                        38 | 40 => Kind::Snare,
-                        39 => Kind::Clap,
-                        _ => Kind::Hat,
-                    };
-                    c.instrument = if let Some(idx) = s.instruments.iter().position(|i| i.kind == k)
-                    {
-                        idx
-                    } else {
-                        s.instruments.push(Instrument::preset(k));
-                        s.instruments.len() - 1
-                    };
-                }
                 let vol = field("v", "vol");
                 c.volume = if vol.len() == 2 && vol.bytes().all(|b| b.is_ascii_digit()) {
                     (vol.parse::<f32>()? * 1.27).round() as u8
@@ -122,12 +105,11 @@ fn legacy(v: &Value) -> Result<Song> {
                         .map_or(64, |v| (v as f32 * 127. / 255.).round() as u8)
                 };
                 let cmd = field("fx", "fxCmd");
-                if cmd.eq_ignore_ascii_case("Q") || cmd.eq_ignore_ascii_case("L") {
-                    c.fx = if cmd.eq_ignore_ascii_case("Q") {
-                        RETRIG
-                    } else {
-                        LOCAL_LOOP
-                    };
+                if ["Q", "L", "Z", "S"]
+                    .iter()
+                    .any(|key| cmd.eq_ignore_ascii_case(key))
+                {
+                    c.fx = cmd.as_bytes()[0].to_ascii_uppercase();
                     c.value = u8::from_str_radix(field("fv", "fxVal"), 16).unwrap_or(0);
                 } else if let Ok(cc @ 0..=127) = cmd.parse::<u8>() {
                     c.fx = 128 + cc;

@@ -25,6 +25,7 @@ pub(crate) struct TrackClock {
     next: usize,
     start: usize,
     repeats: u8,
+    pub tempo: u8,
     memory: u8,
     countdown: u8,
     volume: u16,
@@ -36,6 +37,15 @@ impl TrackClock {
         self.next = 0;
         self.start = 0;
         self.repeats = 0;
+    }
+
+    pub fn seek(&mut self, row: usize) {
+        self.next = row;
+    }
+
+    pub fn song_loop(&mut self, count: u8) -> Option<usize> {
+        self.pattern_loop(count);
+        (count != 0 && self.repeats != 0).then_some(self.next)
     }
 
     pub fn begin_row(&mut self, length: usize) {

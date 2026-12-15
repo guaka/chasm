@@ -74,7 +74,11 @@ fn parse(data: &[u8]) -> Result<(Vec<Clip>, bool)> {
             license_url,
             page: format!("https://archive.org/details/{id}"),
             seconds: duration(&doc["runtime"]).unwrap_or_default(),
+            thumbnail: Some(format!("https://archive.org/services/img/{id}")),
             url: format!("https://archive.org/metadata/{id}"),
+            hd_url: None,
+            full_hd_url: None,
+            resolution: engine::VideoResolution::Compact,
         });
     }
     clips.sort_by(|a, b| match (a.seconds > 0., b.seconds > 0.) {
@@ -184,6 +188,10 @@ mod tests {
         assert_eq!(clips.len(), 1);
         assert_eq!(clips[0].creator, "A, B");
         assert_eq!(clips[0].seconds, 65.);
+        assert_eq!(
+            clips[0].thumbnail.as_deref(),
+            Some("https://archive.org/services/img/sea-1")
+        );
         provider.resolve(|source| {
             assert_eq!(source, Source::Archive);
             parse(RESULTS)

@@ -64,6 +64,7 @@ fn bind(keys: &mut [Binding], index: usize, binding: Binding) {
 }
 #[derive(Default)]
 pub(super) struct Controller {
+    pub island: midi_island::Island,
     pub prefs: Preferences,
     pub devices: Vec<String>,
     pub connected: bool,
@@ -128,6 +129,10 @@ impl App {
             return LiveConfig::default();
         }
         let p = &input.prefs;
+        let selected = self.input_track();
+        let drum_track = (p.mode != Mode::Kit
+            && !self.song.instruments[selected].kind.drum_map().is_empty())
+        .then_some(selected);
         let pads = std::array::from_fn(|i| {
             let Binding { channel, key } = p.pads[i];
             let mut route = PadRoute {
@@ -137,7 +142,9 @@ impl App {
             };
             let k = i % 8;
             let pitch = p.mode == Mode::Pitch || (p.mode == Mode::Auto && i >= 8);
-            let Some(track) = (if pitch {
+            let Some(track) = (if drum_track.is_some() {
+                drum_track
+            } else if pitch {
                 Some(self.input_track())
             } else {
                 self.song.kit_track(k)
@@ -147,7 +154,9 @@ impl App {
             let Some(inst) = self.song.instruments.get(track) else {
                 return route;
             };
-            route.note = if pitch {
+            route.note = if drum_track.is_some() {
+                key
+            } else if pitch {
                 self.song
                     .controller
                     .scale
@@ -156,9 +165,10 @@ impl App {
                 [36, 38, 42, 39, 36, 60, 60, 60][k]
             };
             route.gated = match inst.kind {
-                Kind::Kick | Kind::Snare | Kind::Hat | Kind::Clap => false,
+                kind if kind.percussion() => false,
                 Kind::Sampler if inst.sample.is_none() => return route,
                 Kind::Sampler => pitch || inst.looping,
+                Kind::Video if inst.camera.is_some() => true,
                 Kind::Video if inst.video.is_none() => return route,
                 Kind::Video => pitch || inst.video_loop,
                 Kind::Midi if !input.forward || inst.device.is_empty() => return route,
@@ -169,6 +179,7 @@ impl App {
             route
         });
         LiveConfig {
+            drum_track,
             pads,
             armed: input.armed,
             forward: input.forward,
@@ -253,7 +264,12 @@ impl App {
             self.input.saved = Some(self.input.prefs.clone());
         }
     }
+    pub(super) fn input_name(&self) -> &str {
+        self.input.connection.as_ref().map_or("Disconnected", |c| c.0.as_str())
+    }
     fn raw_input(&mut self, event: InputEvent) {
+        let device = self.input_name().to_owned();
+        self.input.island.input(event, device);
         let (key, value, cc) = match event.message {
             InputMessage::On(k, v) => (k, v, false),
             InputMessage::Off(k) => (k, 0, false),
@@ -292,6 +308,9 @@ impl App {
         }
     }
     pub(super) fn poll_input(&mut self) {
+        while let Some(event) = self.player.sent_event() {
+            self.input.island.output(event);
+        }
         while let Some(event) = self.player.live_event() {
             if matches!(event, audio::LiveEvent::Reset) {
                 self.input.discard = false;

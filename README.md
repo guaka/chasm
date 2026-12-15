@@ -4,6 +4,8 @@ A browser-based MIDI tracker and sequencer inspired by Schism Tracker, featuring
 
 **This is vibe coded... vibe along or vibe off** 🎵
 
+For the [Chasm Native desktop tracker](native/README.md), run `./chasm` from the repository root. On macOS it builds the app on first use and opens the existing bundle on subsequent launches. After source changes, quit Chasm and run `./chasm --build`.
+
 ## Overview
 
 Chasm is a Web MIDI tracker that brings the classic tracker interface to the browser. Create music using pattern-based sequencing, connect to hardware MIDI devices, and experiment with generative ambient compositions.

@@ -68,6 +68,30 @@ impl Message {
     }
 }
 
+/// Driver-accepted messages. This second queue never blocks MIDI delivery.
+#[derive(Clone, Copy)]
+pub struct Sent {
+    device: Device,
+    pub bytes: [u8; 3],
+    pub time: Instant,
+}
+impl Sent {
+    pub fn device(&self) -> &str {
+        self.device.name()
+    }
+}
+
+struct Reporter(Producer<Sent>);
+impl Reporter {
+    fn sent(&mut self, device: Device, bytes: [u8; 3]) {
+        let _ = self.0.push(Sent {
+            device,
+            bytes,
+            time: Instant::now(),
+        });
+    }
+}
+
 #[derive(Default)]
 struct Output {
     port: Option<Port>,
@@ -78,7 +102,7 @@ struct Output {
 }
 
 impl Output {
-    fn send(&mut self, msg: Message) {
+    fn send(&mut self, msg: Message, reporter: &mut Reporter) {
         if self.port.is_none() {
             if self.retry.is_some_and(|t| t > Instant::now()) {
                 return;
@@ -99,6 +123,7 @@ impl Output {
             error(format!("MIDI send failed: {}", msg.device.name()));
             return;
         }
+        reporter.sent(msg.device, msg.bytes);
         let channel = (status & 15) as usize;
         match status {
             0xfa => self.playing = true,
@@ -112,7 +137,7 @@ impl Output {
         }
     }
 
-    fn silence(&mut self, clock: &Clock) {
+    fn silence(&mut self, clock: &Clock, device: Device, reporter: &mut Reporter) {
         let Some(port) = self.port.as_mut() else {
             return;
         };
@@ -121,8 +146,14 @@ impl Output {
         }
         port.flush();
         let now = clock.now();
+        let mut send = |bytes: [u8; 3]| {
+            let len = if bytes[0] == 0xfc { 1 } else { 3 };
+            if port.send(now, &bytes[..len]) {
+                reporter.sent(device, bytes);
+            }
+        };
         if self.playing {
-            port.send(now, &[0xfc]);
+            send([0xfc, 0, 0]);
         }
         for ch in 0..16 {
             if self.channels & (1 << ch) == 0 {
@@ -130,11 +161,11 @@ impl Output {
             }
             for key in 0..128 {
                 if self.notes[ch] & (1 << key) != 0 {
-                    port.send(now, &[0x80 + ch as u8, key, 0]);
+                    send([0x80 + ch as u8, key, 0]);
                 }
             }
             // Flushing the output can also cancel a pending note-off.
-            port.send(now, &[0xb0 + ch as u8, 123, 0]);
+            send([0xb0 + ch as u8, 123, 0]);
         }
         self.channels = 0;
         self.notes = [0; 16];
@@ -142,7 +173,7 @@ impl Output {
     }
 }
 
-fn sender(mut queue: Consumer<Message>, generation: Arc<AtomicU64>) {
+fn sender(mut queue: Consumer<Message>, generation: Arc<AtomicU64>, mut reporter: Reporter) {
     let clock = Clock::new();
     let mut outputs = HashMap::<Device, Output>::new();
     let mut current = 0;
@@ -150,8 +181,8 @@ fn sender(mut queue: Consumer<Message>, generation: Arc<AtomicU64>) {
         let event = queue.pop().ok();
         let next = generation.load(Ordering::Acquire);
         if next != current {
-            for out in outputs.values_mut() {
-                out.silence(&clock);
+            for (&device, out) in &mut outputs {
+                out.silence(&clock, device, &mut reporter);
             }
             if next == u64::MAX {
                 return;
@@ -160,7 +191,10 @@ fn sender(mut queue: Consumer<Message>, generation: Arc<AtomicU64>) {
         }
         if let Some(msg) = event {
             if msg.generation == current {
-                outputs.entry(msg.device).or_default().send(msg);
+                outputs
+                    .entry(msg.device)
+                    .or_default()
+                    .send(msg, &mut reporter);
             }
         } else {
             thread::sleep(Duration::from_micros(if outputs.is_empty() {
@@ -221,10 +255,17 @@ impl Default for Sink {
 
 impl Sink {
     pub fn new() -> Self {
+        Self::monitored().0
+    }
+
+    pub fn monitored() -> (Self, Consumer<Sent>) {
+        let (tx, rx) = RingBuffer::new(1024);
         let (mut sink, queue) = Self::channel();
         let generation = sink.generation.clone();
-        sink.worker = Some(thread::spawn(move || sender(queue, generation)));
-        sink
+        sink.worker = Some(thread::spawn(move || {
+            sender(queue, generation, Reporter(tx))
+        }));
+        (sink, rx)
     }
 
     fn channel() -> (Self, Consumer<Message>) {

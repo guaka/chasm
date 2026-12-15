@@ -19,7 +19,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed},
     },
     thread,
     time::{Duration, Instant},
@@ -51,7 +51,11 @@ struct Metrics {
     rows: Vec<AtomicUsize>,
     peak: AtomicU32,
     reduction: [AtomicU32; 4],
+    bands: [AtomicU32; 3],
+    sounding: AtomicU64,
     tracks: Vec<AtomicU32>,
+    zoom_gains: Vec<AtomicU32>,
+    pan_offsets: Vec<AtomicU32>,
     errors: AtomicUsize,
 }
 
@@ -71,6 +75,9 @@ struct Runtime {
     cursor: f64,
     increment: f64,
     audition: Voice,
+    past: mixer::nna::Background,
+    preview_tick: f64,
+    audition_kit: mixer::KitVoices,
     gate: u32,
     samples: usize,
     beats: f64,
@@ -90,12 +97,16 @@ impl Runtime {
             rows: (0..engine::MAX_TRACKS)
                 .map(|_| Default::default())
                 .collect(),
+            pan_offsets: (0..engine::MAX_TRACKS).map(|_| AtomicU32::new(0)).collect(),
+            zoom_gains: (0..engine::MAX_TRACKS)
+                .map(|_| AtomicU32::new(1f32.to_bits()))
+                .collect(),
             tracks: (0..engine::MAX_TRACKS)
                 .map(|_| Default::default())
                 .collect(),
             ..Default::default()
         });
-        let mut midi = midi::Sink::new();
+        let (mut midi, sent) = midi::Sink::monitored();
         midi.update(&song);
         let (live, controller) = live::Live::new();
         (
@@ -115,11 +126,15 @@ impl Runtime {
                 cursor: 0.,
                 increment: 1.,
                 audition: Voice::new(rate),
+                past: mixer::nna::Background::new(rate),
+                preview_tick: 0.,
+                audition_kit: mixer::KitVoices::new(rate),
                 gate: 0,
                 samples: 0,
                 beats: 0.,
             },
             Player {
+                sent,
                 tx,
                 controller,
                 rx,
@@ -133,6 +148,13 @@ impl Runtime {
 
     fn begin(&mut self, lead: Duration) {
         self.live.block = Instant::now() + lead;
+        for (track, gain) in self.metrics.zoom_gains.iter().enumerate() {
+            self.mixer.set_performance(
+                track,
+                f32::from_bits(gain.load(Relaxed)),
+                f32::from_bits(self.metrics.pan_offsets[track].load(Relaxed)),
+            );
+        }
         self.midi.begin_block(lead, self.rate);
         // Return ownership of both old songs and previews to the UI for
         // destruction. Reserve space *before* taking the corresponding command.
@@ -173,6 +195,8 @@ impl Runtime {
                     self.metrics.order.store(0, Relaxed);
                     self.midi.stop();
                     self.audition.silence();
+                    self.past.apply(engine::Nna::Cut);
+                    self.audition_kit.clear();
                     self.cursor = self.preview.len() as f64;
                 }
                 Command::Preview(pcm, sr) => {
@@ -180,18 +204,28 @@ impl Runtime {
                     self.increment = *sr as f64 / self.rate as f64;
                     self.cursor = 0.;
                     self.audition.silence();
+                    self.past.apply(engine::Nna::Cut);
+                    self.audition_kit.clear();
                 }
                 Command::Note(instrument, note) => {
                     if let Some(inst) = self.song.instruments.get(*instrument) {
                         self.midi.audition(inst, *note);
-                        self.audition.start(
-                            Cell {
-                                note: Some(*note),
-                                instrument: *instrument,
-                                ..Cell::default()
-                            },
-                            inst,
-                        );
+                        let hit = Cell {
+                            note: Some(*note),
+                            instrument: *instrument,
+                            ..Cell::default()
+                        };
+                        if inst.kind == engine::Kind::Video {
+                            self.past.apply(engine::Nna::Off);
+                        } else {
+                            self.past.displace(&mut self.audition, None, &self.song);
+                        }
+                        if self.audition_kit.hit(0, hit, inst) {
+                            self.audition.silence();
+                        } else {
+                            self.audition_kit.clear();
+                            self.audition.start(hit, inst);
+                        }
                         self.cursor = self.preview.len() as f64;
                         self.gate = if inst.kind == engine::Kind::Video {
                             0
@@ -215,6 +249,7 @@ impl Runtime {
             self.gate -= 1;
             if self.gate == 0 {
                 self.audition.release_audio();
+                self.past.apply(engine::Nna::Off);
                 self.midi.end_audition(frame);
             }
         }
@@ -268,6 +303,23 @@ impl Runtime {
                 * self
                     .audition
                     .render_at(&self.song.instruments, self.song.bpm);
+            let preview = if self.audition_kit.active() {
+                if self.transport.is_none() {
+                    self.tail_frames = self.rate * 30;
+                    self.quiet_frames = 0;
+                }
+                self.mixer.preview_drums(&mut self.audition_kit, &self.song)
+            } else {
+                [0.; 2]
+            };
+            if self.past.active() {
+                self.preview_tick += self.song.bpm / (2.5 * self.rate as f64);
+                if self.preview_tick >= 1. {
+                    self.preview_tick -= 1.;
+                    self.past.tick(&self.song);
+                }
+                monitor += 0.6 * self.past.render(&self.song);
+            }
             let mix = if self.transport.is_some() || self.mixer.has_live() {
                 self.mixer.render(&self.song)
             } else if self.tail_frames != 0 {
@@ -290,11 +342,15 @@ impl Runtime {
             } else {
                 [0.; 2]
             };
-            let [l, r] = mix.map(|v| (v + monitor).clamp(-0.99, 0.99));
+            let [l, r] =
+                std::array::from_fn(|i| (mix[i] + monitor + 0.6 * preview[i]).clamp(-0.99, 0.99));
             if self.samples.is_multiple_of(4) {
                 let i = self.samples / 4 % 256;
                 for layer in &self.song.video_layers {
-                    let x = if self.transport.is_some() || self.tail_frames > 0 {
+                    let x = if self.transport.is_some()
+                        || self.tail_frames > 0
+                        || self.mixer.has_live()
+                    {
                         self.mixer.signal[layer.track]
                     } else {
                         0.
@@ -340,6 +396,10 @@ impl Runtime {
             },
             Relaxed,
         );
+        let active = self.transport.is_some() || self.tail_frames > 0 || self.mixer.has_live();
+        for (meter, level) in self.metrics.bands.iter().zip(self.mixer.bands()) {
+            meter.store(if active { level.to_bits() } else { 0 }, Relaxed);
+        }
         for (meter, db) in self.metrics.reduction.iter().zip(self.mixer.reduction) {
             meter.store(
                 if self.transport.is_some() || self.tail_frames != 0 {
@@ -357,6 +417,12 @@ impl Runtime {
             .beats
             .store((self.beats as f32).to_bits(), Relaxed);
         self.metrics.peak.store(peak.to_bits(), Relaxed);
+        if self.transport.is_none() && self.tail_frames == 0 && !self.mixer.has_live() {
+            self.mixer.clear_activity();
+        }
+        self.metrics
+            .sounding
+            .store(self.mixer.sounding_tracks(), Relaxed);
         // Update once per block with instant attack and an exponential falloff.
         let decay = (-8. * buffer.len() as f32 / (channels as f32 * self.rate as f32)).exp();
         for (meter, peak) in self.metrics.tracks.iter().zip(&mut self.mixer.peaks) {
@@ -384,12 +450,16 @@ impl Runtime {
             // on the same 48 kHz timeline. Pure MIDI skips the audio graph.
             if (self.cursor as usize) < self.preview.len()
                 || self.audition.active()
+                || self.audition_kit.active()
+                || self.past.active()
                 || self.mixer.has_live()
                 || (self.transport.is_some()
                     && self.song.instruments.iter().any(|i| i.video.is_some()))
             {
                 self.render_block(&mut [0f32; 96], 1);
             } else {
+                self.mixer.clear_activity();
+                self.metrics.sounding.store(0, Relaxed);
                 self.metrics.video.store(0, Relaxed);
                 self.metrics.audition_video.store(0, Relaxed);
                 for track in &self.metrics.track_video {
@@ -409,6 +479,7 @@ impl Runtime {
 }
 
 pub struct Player {
+    sent: Consumer<midi::Sent>,
     controller: live::Controller,
     pub status: String,
     stream: Option<cpal::Stream>,
@@ -419,6 +490,10 @@ pub struct Player {
 }
 
 impl Player {
+    pub fn sent_event(&mut self) -> Option<midi::Sent> {
+        self.sent.pop().ok()
+    }
+
     pub fn new(song: Song) -> Self {
         match Self::open(song.clone()) {
             Ok(p) => p,
@@ -607,6 +682,33 @@ impl Player {
     pub fn meter(&self) -> f32 {
         f32::from_bits(self.metrics.peak.load(Relaxed))
     }
+    /// Temporary performance gain, independent of song faders and automation.
+    pub fn set_visual_zoom(&self, zoom: &[f32; engine::MAX_TRACKS]) {
+        for (target, &scale) in self.metrics.zoom_gains.iter().zip(zoom) {
+            let gain = if scale.is_finite() {
+                scale.clamp(0.25, 4.).sqrt()
+            } else {
+                1.
+            };
+            if target.load(Relaxed) != gain.to_bits() {
+                target.store(gain.to_bits(), Relaxed);
+            }
+        }
+    }
+
+    pub fn set_visual_pan(&self, offsets: &[f32; engine::MAX_TRACKS]) {
+        for (target, &offset) in self.metrics.pan_offsets.iter().zip(offsets) {
+            let pan = if offset.is_finite() {
+                offset.clamp(-2., 2.)
+            } else {
+                0.
+            };
+            if target.load(Relaxed) != pan.to_bits() {
+                target.store(pan.to_bits(), Relaxed);
+            }
+        }
+    }
+
     pub fn track_meter(&self, track: usize) -> f32 {
         f32::from_bits(self.metrics.tracks[track].load(Relaxed))
     }
@@ -620,7 +722,8 @@ pub fn export(song: &Song, path: &Path) -> Result<()> {
     render(song, path, false, |_, _| Ok(()))
 }
 
-/// Drive a video encoder and WAV writer from a single traversal. This never
+/// Render the order, one empty pattern at the final tempo, then the release.
+/// Drive the video encoder and WAV writer from one sample clock. This never
 /// opens an audio device or sends events to external MIDI hardware.
 pub fn export_frames(
     song: &Song,
@@ -628,6 +731,54 @@ pub fn export_frames(
     frame: impl FnMut(u64, &dyn SceneSignal) -> Result<()>,
 ) -> Result<()> {
     render(song, path, true, frame)
+}
+
+fn movie_timeline(song: &Song) -> Song {
+    // Append only to the offline timeline after validation, so even a project
+    // using every pattern/order slot can have an outro. The normal transport
+    // carries tick phase, speed and tempo across the boundary without reloading
+    // the first row. Sample and video payloads are shared through Arc.
+    let mut timeline = song.clone();
+    let last = *song.order.last().expect("validated nonempty order");
+    let blank = engine::Pattern::new(song.patterns[last].length(), song.tracks.len());
+    timeline.order.push(timeline.patterns.len());
+    timeline.patterns.push(blank);
+    timeline
+}
+
+#[derive(Clone, Copy)]
+pub struct MovieDuration {
+    pub arrangement: f64,
+    pub total: f64,
+}
+
+/// Walk the same transport as export, without synthesizing or sending MIDI.
+/// At 102 Hz the maximum tempo (255 BPM) advances one tick per step.
+pub fn movie_duration(song: &Song) -> Result<MovieDuration> {
+    song.validate()?;
+    let timeline = movie_timeline(song);
+    let mut transport = Transport::new(None);
+    let mut seconds = 2.; // release after the empty pattern
+    let mut arrangement = 0.;
+    loop {
+        if let Some(tick) = transport.advance(&timeline, 102) {
+            if tick.wrapped {
+                return Ok(MovieDuration {
+                    arrangement,
+                    total: seconds,
+                });
+            }
+            let tick_seconds = 2.5 / transport.tempo(&timeline);
+            if tick.pattern < song.patterns.len() {
+                arrangement += tick_seconds;
+            }
+            seconds += tick_seconds;
+            ensure!(
+                seconds * f64::from(movie::RATE) * 4. < f64::from(u32::MAX - 128),
+                "Song exceeds stereo WAV size limit"
+            );
+        }
+    }
 }
 
 fn render(
@@ -638,6 +789,8 @@ fn render(
 ) -> Result<()> {
     use movie::RATE;
     song.validate()?;
+    let timeline = video.then(|| movie_timeline(song));
+    let song = timeline.as_ref().unwrap_or(song);
     let frames = song
         .order
         .iter()
@@ -675,6 +828,11 @@ fn render(
                 tail = Some(RATE * 2 - 1);
                 mixer.release();
             } else {
+                if tick.tick == 0
+                    && let Some(frame) = &mut scene
+                {
+                    frame.row = Some(tick);
+                }
                 mixer.tick(song, tick);
             }
         }
@@ -701,6 +859,112 @@ fn render(
 mod tests {
     use super::*;
     use engine::{Instrument, Kind, Sample};
+
+    #[test]
+    fn preview_kit_uses_pan_and_direct_delay_send() {
+        let mut song = Song::blank();
+        song.instruments[0] = Instrument::preset(Kind::Kit909);
+        let mut kick = song.instruments[0].drum_params(engine::Drum::Kick);
+        kick.decay = 0.04;
+        kick.pan = 1.;
+        kick.sends[0] = 0.5;
+        song.instruments[0].drums.insert(engine::Drum::Kick, kick);
+        song.returns.delay_ticks = 3;
+        let (mut rt, mut player) = Runtime::new(song, 48000);
+        player.preview_note(0, 36);
+        let mut out = vec![0f32; 8000];
+        rt.fill(&mut out, 2, Duration::ZERO);
+        assert!(out[..4000].as_chunks::<2>().0.iter().all(|[l, _]| *l == 0.));
+        assert!(
+            out[..4000]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .any(|[_, r]| r.abs() > 0.01)
+        );
+        assert!(
+            out[5760..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .any(|[l, _]| l.abs() > 0.01)
+        );
+    }
+
+    #[test]
+    fn visual_activity_is_track_local_and_outlives_a_single_sample_by_one_frame() -> Result<()> {
+        let mut song = Song::blank();
+        song.bpm = 120.;
+        song.patterns[0].resize(2, 0, 0);
+        for ch in 0..2 {
+            song.add_video_layer(ch);
+            song.instruments[ch] = Instrument {
+                sample: Some(Sample {
+                    pcm: Arc::from([0.6]),
+                    rate: 48000,
+                    ..Default::default()
+                }),
+                looping: ch == 1,
+                ..Instrument::preset(Kind::Sampler)
+            };
+            song.patterns[0].rows[0][ch].note = Some(60);
+        }
+        song.patterns[0].rows[1][0].note = Some(60);
+        let (mut rt, mut player) = Runtime::new(song.clone(), 48000);
+        player.play(None);
+        rt.fill(&mut [0f32; 1600], 1, Duration::ZERO);
+        assert!(player.sounding(0) && player.sounding(1));
+        assert!(player.master_bands().iter().any(|v| *v > 0.));
+        rt.fill(&mut [0f32; 1], 1, Duration::ZERO);
+        assert!(!player.sounding(0) && player.sounding(1));
+        assert!(player.track_meter(0) > 0.);
+        rt.fill(&mut [0f32; 4400], 1, Duration::ZERO);
+        assert!(player.sounding(0));
+        let path = std::env::temp_dir().join(format!("chasm-activity-{}.wav", std::process::id()));
+        export_frames(&song, &path, |frame, signal| {
+            if frame <= 5 {
+                assert!(signal.master_bands().iter().any(|v| *v > 0.));
+                assert_eq!(signal.track_step(0), Some((0, usize::from(frame >= 4))));
+                assert_eq!(signal.sounding(0), matches!(frame, 0 | 4));
+                assert!(signal.sounding(1));
+            }
+            Ok(())
+        })?;
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn visual_zoom_slews_above_full_fader_and_returns_to_unity() {
+        let mut song = Song::blank();
+        song.tracks[0].volume = 1.;
+        song.instruments[0] = Instrument {
+            sample: Some(Sample {
+                pcm: vec![0.1; 8192].into(),
+                rate: 48000,
+                ..Default::default()
+            }),
+            ..Instrument::preset(Kind::Sampler)
+        };
+        song.patterns[0].rows[0][0].note = Some(60);
+        let (mut rt, mut player) = Runtime::new(song, 48000);
+        player.play(None);
+        let mut block = [0f32; 1200];
+        let mut zoom = [1.; engine::MAX_TRACKS];
+        rt.fill(&mut block, 1, Duration::ZERO);
+        let base = rt.mixer.signal[0];
+        assert!(base > 0.);
+        for (scale, gain) in [(4., 2.), (1., 1.), (0.25, 0.5), (1., 1.)] {
+            zoom[0] = scale;
+            player.set_visual_zoom(&zoom);
+            let before = rt.mixer.signal[0];
+            rt.fill(&mut block[..1], 1, Duration::ZERO);
+            assert!((rt.mixer.signal[0] - before).abs() < base * 0.01);
+            rt.fill(&mut block, 1, Duration::ZERO);
+            assert!((rt.mixer.signal[0] - base * gain).abs() < 0.00001);
+        }
+        assert_eq!(rt.song.tracks[0].volume, 1.);
+    }
 
     #[test]
     fn sample_accurate_loop_reverse_and_release() {
@@ -894,7 +1158,7 @@ mod tests {
     }
 
     #[test]
-    fn movie_clock_tracks_video_and_matches_wav() -> Result<()> {
+    fn movie_clock_keeps_clip_running_through_one_blank_pattern() -> Result<()> {
         let mut song = Song::blank();
         song.patterns[0].resize(1, 0, 0);
         song.instruments[0] = clip(Kind::Video);
@@ -911,14 +1175,54 @@ mod tests {
                 assert_eq!(signal.track_video_position(0).unwrap().0, 0);
                 assert!(signal.track_meter(0) > 0.);
             }
-            assert_eq!(signal.playing(), index < 4);
+            if index == 5 {
+                // The original row ended at 120 ms. The clip must keep
+                // advancing instead of starting over or being released.
+                assert_eq!(signal.track_video_position(0), Some((0, 8000)));
+            }
+            assert_eq!(signal.playing(), index < 8);
             count += 1;
             Ok(())
         })?;
-        assert_eq!(count, 64);
-        assert!(std::fs::read(&wav)? == std::fs::read(&mix)?);
+        assert_eq!(count, 68);
+        assert_eq!(hound::WavReader::open(&wav)?.duration(), 5760 + 96000);
+        assert_eq!(hound::WavReader::open(&mix)?.duration(), 2 * 5760 + 96000);
+        assert_eq!(song.order, [0]);
+        assert_eq!(song.patterns.len(), 1);
         std::fs::remove_file(wav)?;
         std::fs::remove_file(mix)?;
+        Ok(())
+    }
+
+    #[test]
+    fn movie_outro_uses_last_order_length_speed_and_tempo() -> Result<()> {
+        let mut song = Song::blank();
+        song.patterns[0].resize(3, 0, 7);
+        song.patterns
+            .push(engine::Pattern::new(1, song.tracks.len()));
+        song.order = vec![1, 1, 0];
+        for (pattern, tempo, speed) in [(1, 120, 6), (0, 100, 4)] {
+            let row = &mut song.patterns[pattern].rows[0];
+            row[0].fx = b'T';
+            row[0].value = tempo;
+            row[1].fx = b'A';
+            row[1].value = speed;
+        }
+        let path = std::env::temp_dir().join(format!("chasm-outro-{}.wav", std::process::id()));
+        let mut frames = 0;
+        export_frames(&song, &path, |_, _| {
+            frames += 1;
+            Ok(())
+        })?;
+        let duration = hound::WavReader::open(&path)?.duration();
+        std::fs::remove_file(path)?;
+        // Two 6000-sample rows, then three 4800-sample rows twice.
+        // The seven-row local lane must not extend the ending.
+        assert_eq!(duration, 2 * 6000 + 2 * 3 * 4800 + 96000);
+        assert_eq!(frames, 86);
+        let estimate = movie_duration(&song)?;
+        assert!((estimate.total - f64::from(duration) / 48000.).abs() < 1e-6);
+        assert!((estimate.arrangement - 0.55).abs() < 1e-6);
         Ok(())
     }
 

@@ -120,6 +120,13 @@ pub(super) fn read(
     }
     let h = part(file, ptr, 80)?;
     ensure!(&h[..4] == b"IMPS", "Missing IMPS header");
+    inst.it = Some(engine::it::ItSample {
+        sample_gain: h[17].min(64),
+        instrument_gain: 128,
+        pan: (h[47] & 128 != 0).then_some((h[47] & 127).min(64)),
+        modulation: Default::default(),
+        flags: file[44],
+    });
     inst.name = text(&h[20..46]);
     let flags = h[18];
     let len = dword(h, 48)?;
@@ -165,33 +172,26 @@ pub(super) fn read(
             *x = (*x + y) / 2;
         }
     }
-    let from = dword(h, 52)?;
-    let end = dword(h, 56)?.min(len);
-    if flags & 16 != 0 && from < end {
+    // Keep the entire PCM. A sustain loop can extend beyond the normal
+    // loop, or release into a tail that is never heard while held.
+    let region = |offset, enable, direction| -> Result<Option<engine::SampleLoop>> {
+        let start = dword(h, offset)?;
+        let end = dword(h, offset + 4)?.min(len);
+        Ok(
+            (flags & enable != 0 && start < end).then_some(engine::SampleLoop {
+                start,
+                end,
+                ping_pong: flags & direction != 0,
+            }),
+        )
+    };
+    if let Some(region) = region(52, 16, 64)? {
         inst.looping = true;
-        inst.loop_from = from;
-        // A reflected tail turns a bidirectional loop into a forward one.
-        if flags & 64 != 0 && end - from > 2 {
-            let tail = end - from - 2;
-            ensure!(
-                tail <= *budget && end + tail <= 16 * 1024 * 1024,
-                "Reflected loop too large"
-            );
-            *budget -= tail;
-            pcm.truncate(end);
-            pcm.extend(
-                (from + 1..end - 1)
-                    .rev()
-                    .map(|j| pcm[j])
-                    .collect::<Vec<_>>(),
-            );
-        } else {
-            inst.end = end as f32 / len as f32;
-            if ((inst.end * len as f32) as usize) < end {
-                inst.end = inst.end.next_up();
-            }
-        }
+        inst.loop_from = region.start;
+        inst.loop_end = Some(region.end);
+        inst.ping_pong = region.ping_pong;
     }
+    inst.sustain_loop = region(64, 32, 128)?;
     let rate = match dword(h, 60)? {
         0 => 8363,
         n => n.clamp(1, 768000) as u32,
@@ -227,10 +227,7 @@ pub(super) fn read(
         source: "Impulse Tracker".into(),
         ..Default::default()
     });
-    Ok((
-        inst,
-        ((u16::from(vol) * u16::from(h[17].min(64)) + 32) / 64) as u8,
-    ))
+    Ok((inst, vol))
 }
 
 #[cfg(test)]

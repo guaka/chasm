@@ -96,10 +96,40 @@ fn unpack(file: &[u8], ptr: usize, channels: &mut usize) -> Result<Packed> {
     Ok(Packed { events, rows })
 }
 
+fn envelope(data: &[u8], offset: usize, centered: bool) -> Result<Option<engine::it::Envelope>> {
+    let h = part(data, offset, 6)?;
+    if h[0] & 1 == 0 || h[1] == 0 {
+        return Ok(None);
+    }
+    let nodes = part(data, offset + 6, 3 * usize::from(h[1].min(25)))?;
+    let mut points = Vec::new();
+    let mut tick = 0;
+    for node in nodes.as_chunks::<3>().0 {
+        if !points.is_empty() {
+            tick = tick.max(word(node, 1)?);
+        }
+        let value = i16::from(node[0] as i8) + if centered { 32 } else { 0 };
+        points.push((tick, value.clamp(0, 64) as u8));
+    }
+    let range = |flag: u8, index: usize| {
+        if h[0] & flag == 0 {
+            return None;
+        }
+        let a = points.get(usize::from(h[index]))?.0;
+        let b = points.get(usize::from(h[index + 1]))?.0;
+        (a <= b).then_some((a, b))
+    };
+    Ok(Some(engine::it::Envelope {
+        sustain: range(4, 4),
+        repeat: range(2, 2),
+        points,
+    }))
+}
+
 fn convert(
     p: &Packed,
     channels: usize,
-    maps: &[&[u8]],
+    maps: &[Vec<u8>],
     volumes: &[u8],
     held: &mut [u8; 64],
 ) -> Pattern {
@@ -138,7 +168,15 @@ fn convert(
             .filter(|&v| v <= 64)
             .unwrap_or_else(|| volumes.get(instrument).copied().unwrap_or(64));
         c.volume = ((u16::from(vol) * 127 + 32) / 64) as u8;
+        c.it = Some(engine::it::ItCell {
+            column: ev.volume,
+            instrument_set: ev.instrument != 0,
+            cut: ev.note == Some(254),
+            fade: matches!(ev.note, Some(120..=253)),
+            reuse_volume: ev.instrument == 0 && !matches!(ev.volume, Some(0..=64)),
+        });
         let (cmd, value) = ev.effect;
+        let cmd = cmd & 31;
         if (1..=26).contains(&cmd) {
             // Reserve uppercase L for Chasm's local loop. IT L is porta + volume slide.
             c.fx = if cmd == 12 { b'l' } else { b'A' + cmd - 1 };
@@ -176,16 +214,47 @@ pub(super) fn import(data: &[u8], cache: &Path) -> Result<Song> {
     }
     let ptr = |i: usize| dword(data, 192 + orders + 4 * i);
     let mut maps = Vec::new();
+    let mut actions = Vec::new();
     if h[44] & 4 != 0 {
         for j in 0..instruments {
             let offset = ptr(j)?;
             if offset == 0 {
-                maps.push(&data[..0]);
+                maps.push(Vec::new());
+                actions.push((engine::Nna::Cut, 0, 128, None, Default::default()));
                 continue;
             }
             let ins = part(data, offset, 304)?;
             ensure!(&ins[..4] == b"IMPI", "Invalid IT instrument {}", j + 1);
-            maps.push(&ins[64..304]);
+            // Schism fmt/iti.c uses twice the fadeout scale for old instruments.
+            let (action, fadeout) = if word(h, 42)? >= 0x200 {
+                (ins[17], word(ins, 20)?)
+            } else {
+                (ins[26], word(ins, 24)?.saturating_mul(2))
+            };
+            let (gain, pan, env) = if word(h, 42)? >= 0x200 {
+                (
+                    ins[24].min(128),
+                    (ins[25] & 128 == 0).then_some(ins[25].min(64)),
+                    engine::it::Modulation {
+                        volume: envelope(data, offset + 304, false)?,
+                        pan: envelope(data, offset + 386, true)?,
+                        pitch: envelope(data, offset + 468, true)?,
+                        filter: data[offset + 468] & 128 != 0,
+                        cutoff: (ins[58] & 128 != 0).then_some(ins[58] & 127),
+                        resonance: (ins[59] & 128 != 0).then_some(ins[59] & 127),
+                    },
+                )
+            } else {
+                (128, None, Default::default())
+            };
+            actions.push((
+                engine::Nna::ALL[usize::from(action % 4)],
+                fadeout.min(1024),
+                gain,
+                pan,
+                env,
+            ));
+            maps.push(ins[64..304].to_vec());
         }
     }
     let count = patterns.max(1 + song.order.iter().max().unwrap());
@@ -211,6 +280,7 @@ pub(super) fn import(data: &[u8], cache: &Path) -> Result<Song> {
         track.name = format!("IT {:02}", ch + 1);
         let pan = h[64 + ch];
         track.mute = pan & 128 != 0;
+        track.surround = h[44] & 1 != 0 && pan & 127 == 100;
         track.pan = if h[44] & 1 != 0 && pan & 127 <= 64 {
             f32::from(pan & 127) / 32. - 1.
         } else {
@@ -231,9 +301,50 @@ pub(super) fn import(data: &[u8], cache: &Path) -> Result<Song> {
         song.instruments.push(i);
         volumes.push(vol);
     }
-    song.instruments.resize_with(channels.max(samples + 1), || {
-        Instrument::preset(Kind::Sampler)
-    });
+    // A single sample can be mapped to several IT instruments with different
+    // actions. Share the PCM and split settings where the bank has room.
+    let mut bindings = std::collections::BTreeMap::new();
+    let mut assigned = vec![false; samples + 1];
+    let defaults: Vec<_> = song
+        .instruments
+        .iter()
+        .map(|i| i.it.as_ref().and_then(|it| it.pan))
+        .collect();
+    for (map, &(nna, fadeout, gain, pan, ref env)) in maps.iter_mut().zip(&actions) {
+        for key in map.as_chunks_mut::<2>().0 {
+            let id = usize::from(key[1]);
+            if id == 0 || id > samples {
+                key[1] = 0;
+                continue;
+            }
+            key[1] = *bindings
+                .entry((id, nna as u8, fadeout, gain, pan, env))
+                .or_insert_with(|| {
+                    let target = if !assigned[id] {
+                        assigned[id] = true;
+                        id
+                    } else if song.instruments.len() < 256 {
+                        song.instruments.push(song.instruments[id].clone());
+                        volumes.push(volumes[id]);
+                        song.instruments.len() - 1
+                    } else {
+                        return id as u8;
+                    };
+                    song.instruments[target].nna = nna;
+                    song.instruments[target].fadeout = fadeout;
+                    if let Some(it) = &mut song.instruments[target].it {
+                        it.instrument_gain = gain;
+                        it.pan = defaults[id].or(pan);
+                        it.modulation = env.clone();
+                    }
+                    target as u8
+                });
+        }
+    }
+    song.instruments
+        .resize_with(channels.max(song.instruments.len()), || {
+            Instrument::preset(Kind::Sampler)
+        });
     // Resolve instrument memory in first-play order. Preserve pattern numbers and repeats.
     let mut converted = vec![None; count];
     let mut held = [0; 64];
@@ -308,7 +419,7 @@ mod tests {
 #[test]
 fn packed_masks_maps_and_sixty_four_channels() -> Result<()> {
     // IT keyboard map sends C-5 to sample 1 transposed up a fifth.
-    let mut file = vec![0u8; 780];
+    let mut file = vec![0u8; 1020];
     file[..4].copy_from_slice(b"IMPM");
     file[32] = 4;
     file[34] = 1;
@@ -321,27 +432,37 @@ fn packed_masks_maps_and_sixty_four_channels() -> Result<()> {
     file[64..128].fill(32);
     file[128..192].fill(64);
     file[192..196].copy_from_slice(&[0, 254, 0, 255]);
-    for (n, ptr) in [220u32, 550, 700].into_iter().enumerate() {
+    for (n, ptr) in [220u32, 790, 940].into_iter().enumerate() {
         file[196 + 4 * n..200 + 4 * n].copy_from_slice(&ptr.to_le_bytes());
     }
+    file[42..44].copy_from_slice(&0x200u16.to_le_bytes());
     file[220..224].copy_from_slice(b"IMPI");
+    file[237] = 3;
+    file[240] = 64;
+    file[244] = 96;
+    file[245] = 40;
+    file[524..539].copy_from_slice(&[5, 3, 0, 0, 1, 1, 64, 0, 0, 32, 8, 0, 0, 18, 0]);
     file[404..406].copy_from_slice(&[67, 1]);
-    let h = &mut file[550..630];
+    file[606..618].copy_from_slice(&[1, 2, 0, 0, 0, 0, 224, 0, 0, 32, 8, 0]);
+    file[688..700].copy_from_slice(&[1, 2, 0, 0, 0, 0, 0, 0, 0, 12, 8, 0]);
+    let h = &mut file[790..870];
     h[..4].copy_from_slice(b"IMPS");
-    h[17] = 64;
-    h[18] = 17;
+    h[17] = 32;
+    h[18] = 1 | 16 | 32 | 64 | 128;
+    h[64] = 0;
+    h[68] = 3;
     h[19] = 64;
     h[46] = 1;
     h[48] = 4;
     h[52] = 1;
     h[56] = 4;
     h[60..64].copy_from_slice(&8363u32.to_le_bytes());
-    h[72..76].copy_from_slice(&650u32.to_le_bytes());
-    file[650..654].copy_from_slice(&[0, 64, 128, 255]);
+    h[72..76].copy_from_slice(&890u32.to_le_bytes());
+    file[890..894].copy_from_slice(&[0, 64, 128, 255]);
     let events = [192, 15, 60, 1, 32, 17, 0x93, 0, 192, 240, 0, 192, 1, 255, 0];
-    file[700] = events.len() as u8;
-    file[702] = 3;
-    file[708..708 + events.len()].copy_from_slice(&events);
+    file[940] = events.len() as u8;
+    file[942] = 3;
+    file[948..948 + events.len()].copy_from_slice(&events);
     let dir = tempfile::tempdir()?;
     let song = import(&file, dir.path())?;
     assert_eq!(song.order, [0, 0]);
@@ -354,14 +475,43 @@ fn packed_masks_maps_and_sixty_four_channels() -> Result<()> {
         (Some(79), 1, 64, b'Q', 0x93)
     );
     assert_eq!(rows[2][63].note, Some(OFF));
+    assert_eq!(song.instruments[1].nna, engine::Nna::Fade);
+    assert_eq!(song.instruments[1].fadeout, 64);
     assert_eq!(song.instruments[1].loop_from, 1);
     let project = dir.path().join("project/song.json");
     crate::save(&project, &song)?;
     let loaded = crate::load(&project)?;
+    let inst = &loaded.instruments[1];
+    assert!(inst.ping_pong);
+    assert_eq!(inst.loop_end, Some(4));
+    assert_eq!(
+        inst.sustain_loop,
+        Some(engine::SampleLoop {
+            start: 0,
+            end: 3,
+            ping_pong: true
+        })
+    );
+    let it = inst.it.as_ref().unwrap();
+    assert_eq!(it.sample_gain, 32);
+    assert_eq!(it.instrument_gain, 96);
+    assert_eq!(it.pan, Some(40));
+    let env = it.modulation.volume.as_ref().unwrap();
+    assert_eq!(
+        it.modulation.pan.as_ref().unwrap().points,
+        [(0, 0), (8, 64)]
+    );
+    assert_eq!(
+        it.modulation.pitch.as_ref().unwrap().points,
+        [(0, 32), (8, 44)]
+    );
+    assert_eq!(env.sustain, Some((8, 8)));
+    assert_eq!(env.level(4), 0.75);
+    assert_eq!(loaded.patterns[0].rows[0][63].it.unwrap().column, Some(32));
     let sample = loaded.instruments[1].sample.as_ref().unwrap();
     assert_eq!(sample.rate, 8363);
     assert_eq!(&*sample.pcm, &[0., 0.5, -1., -1. / 128.]);
-    for cut in [0, 190, 218, 509, 699, 711] {
+    for cut in [0, 190, 218, 509, 939, 951] {
         assert!(import(&file[..cut], dir.path()).is_err());
     }
     Ok(())

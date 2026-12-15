@@ -1,0 +1,19 @@
+#!/bin/bash
+# Launch Chasm Native from any working directory.
+set -euo pipefail
+cd "$(dirname "$0")/native"
+
+case "$*" in
+    ""|--build) ;;
+    *) echo "Usage: $0 [--build]" >&2; exit 2 ;;
+esac
+
+if [[ $(uname -s) == Darwin ]]; then
+    app="${CARGO_TARGET_DIR:-target}/release/Chasm Native.app"
+    if [[ ${1:-} == --build || ! -x "$app/Contents/MacOS/Chasm" ]]; then
+        ./bundle-macos.sh --release
+    fi
+    exec open "$app"
+fi
+
+exec cargo run --locked --release -p chasm-desktop

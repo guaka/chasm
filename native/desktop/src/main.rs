@@ -5,20 +5,27 @@ use std::{
     sync::mpsc,
     time::Duration,
 };
+mod camera;
+mod cast;
 mod controller;
 mod editor;
 mod envelope;
+mod fullscreen;
 mod glitch;
 mod input;
+mod midi_island;
 mod mixer;
 mod movie;
 mod order;
 mod panels;
+mod picture_drop;
 mod recording;
 mod samples;
 mod session;
+mod settings;
 mod space;
 mod video;
+mod visual_fx;
 mod visuals;
 use editor::Cursor;
 use samples::Browser;
@@ -76,6 +83,20 @@ enum View {
     Help,
 }
 
+fn save_destination(project: Option<&Path>, save_as: bool) -> Option<PathBuf> {
+    if !save_as && let Some(path) = project.filter(|p| !library::is_it(p)) {
+        return Some(path.to_owned());
+    }
+    let (directory, filename) = save_defaults(project);
+    let mut dialog = rfd::FileDialog::new()
+        .add_filter("Chasm", &["json"])
+        .set_file_name(filename);
+    if let Some(dir) = directory {
+        dialog = dialog.set_directory(dir);
+    }
+    dialog.save_file()
+}
+
 fn save_defaults(project: Option<&Path>) -> (Option<&Path>, &str) {
     let directory = project.and_then(Path::parent).filter(|dir| dir.is_dir());
     let filename = project
@@ -98,10 +119,14 @@ struct Presentation {
     entered: bool,
 }
 struct App {
+    target: Option<fullscreen::Target>,
+    settings: settings::Settings,
+    settings_open: bool,
     input: input::Controller,
     song: Song,
     player: audio::Player,
     view: View,
+    cast: Option<cast::Preview>,
     presentation: Option<Presentation>,
     preview_click: Option<(View, f64, Pos2)>,
     pattern: usize,
@@ -117,9 +142,12 @@ struct App {
     status: String,
     devices: Vec<String>,
     browser: Browser,
+    camera: camera::Input,
     visuals: visuals::Stage,
+    picture_drop: picture_drop::Target,
     deck: video::Deck,
     movie: Option<std::sync::Arc<movie::Progress>>,
+    mp4: Option<movie::Options>,
     job: Option<mpsc::Receiver<anyhow::Result<Completed>>>,
     path: Option<PathBuf>,
     revision: u64,
@@ -159,7 +187,11 @@ impl App {
             player,
             input: Default::default(),
             view: View::Pattern,
+            cast: None,
             presentation: None,
+            target: None,
+            settings: Default::default(),
+            settings_open: false,
             preview_click: None,
             pattern: 0,
             browser_target: None,
@@ -174,9 +206,12 @@ impl App {
             status: "Demo  /  Glass Circuit".into(),
             devices: midi::devices(),
             browser: Browser::default(),
+            camera: Default::default(),
             visuals: Default::default(),
+            picture_drop: Default::default(),
             deck: Default::default(),
             movie: None,
+            mp4: None,
             job: None,
             path: None,
             revision: 0,
@@ -208,8 +243,10 @@ impl App {
     }
     fn undo(&mut self) {
         if let Some(song) = self.undo.pop() {
+            self.visuals.cancel_fade();
             self.reset_input();
             self.song = song;
+            self.mixer_track = self.mixer_track.min(self.song.tracks.len() - 1);
             self.pattern = self.pattern.min(self.song.patterns.len() - 1);
             self.reset_pattern_cursor();
             self.change();
@@ -311,6 +348,7 @@ impl App {
         }
     }
     fn replace(&mut self, song: Song, path: Option<PathBuf>) {
+        self.cast = None;
         self.reset_input();
         self.player.stop();
         self.status = path.as_ref().map_or_else(
@@ -318,7 +356,9 @@ impl App {
             |p| format!("Opened {}", p.display()),
         );
         self.deck = Default::default();
+        self.camera = Default::default();
         self.visuals = Default::default();
+        self.visuals.sync_performance(&self.player);
         self.song = song;
         visuals::initialize(&mut self.song);
         self.mixer_track = 0;
@@ -364,15 +404,8 @@ impl App {
                     });
                 }
             }
-            "Save" => {
-                let (directory, filename) = save_defaults(self.path.as_deref());
-                let mut dialog = dialog
-                    .add_filter("Chasm", &["json"])
-                    .set_file_name(filename);
-                if let Some(dir) = directory {
-                    dialog = dialog.set_directory(dir);
-                }
-                if let Some(path) = dialog.save_file() {
+            "Save" | "Save As" => {
+                if let Some(path) = save_destination(self.path.as_deref(), action == "Save As") {
                     let song = self.song.clone();
                     let rev = self.revision;
                     self.job("Saving project", move || {
@@ -382,27 +415,9 @@ impl App {
                 }
             }
             "MP4" => {
-                let stem = self
-                    .path
-                    .as_deref()
-                    .and_then(Path::file_stem)
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("mix");
-                let mut dialog = dialog
-                    .add_filter("MP4", &["mp4"])
-                    .set_file_name(format!("{stem}.mp4"));
-                if let Some(directory) = save_defaults(self.path.as_deref()).0 {
-                    dialog = dialog.set_directory(directory);
-                }
-                if let Some(path) = dialog.save_file() {
-                    let song = self.song.clone();
-                    let progress = std::sync::Arc::new(movie::Progress::default());
-                    self.movie = Some(progress.clone());
-                    self.job("Rendering MP4", move || {
-                        movie::export(&song, &path, &progress)?;
-                        Ok(Completed::Exported(path))
-                    });
-                }
+                self.cursor.held = None;
+                self.preview_click = None;
+                self.mp4 = Some(movie::Options::new(self.song.clone(), self.settings.output));
             }
             "WAV" => {
                 if let Some(path) = dialog
@@ -465,7 +480,11 @@ impl App {
                 self.change();
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                for action in ["MP4", "WAV", "Save", "Open", "New"] {
+                if ui.button("Settings").on_hover_text("Cmd/Ctrl+,").clicked() {
+                    self.settings_open = true;
+                    self.cursor.held = None;
+                }
+                for action in ["MP4", "WAV", "Save As", "Save", "Open", "New"] {
                     if ui.button(action).clicked() {
                         self.file(action);
                     }
@@ -503,6 +522,13 @@ impl App {
                 ui.selectable_value(&mut self.view, view, text);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if self.camera.running()
+                    && ui
+                        .button(RichText::new("● Stop camera").color(PEACH))
+                        .clicked()
+                {
+                    self.stop_camera();
+                }
                 let meter = self.player.meter().clamp(0., 1.);
                 let (rect, _) = ui.allocate_exact_size(vec2(105., 12.), Sense::hover());
                 for i in 0..21 {
@@ -534,18 +560,30 @@ impl App {
 }
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &Context, input: &mut RawInput) {
-        if self.view == View::Pattern && self.confirm.is_none() && !ctx.wants_keyboard_input() {
+        if self.view == View::Pattern
+            && !self.settings_open
+            && self.mp4.is_none()
+            && self.confirm.is_none()
+            && !ctx.wants_keyboard_input()
+        {
             self.transpose_scroll(input);
         }
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.release_target();
         if let Err(e) = self.flush_session() {
             eprintln!("Session save failed: {e:#}");
         }
     }
-    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+        self.poll_picture();
+        self.poll_camera(ctx);
+        self.prepare_target(frame);
+        self.picture_drop = picture_drop::Target::read(ctx, frame);
         self.draw(ctx);
+        self.finish_picture_drop(ctx);
+        self.update_cast(ctx);
     }
 }
 impl App {
@@ -566,6 +604,28 @@ impl App {
     }
 
     fn show_presentation(&mut self, ctx: &Context) -> bool {
+        let shortcut = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                Event::Key {
+                    key: key @ (Key::Comma | Key::F | Key::R),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: m,
+                    ..
+                } if m.command && !m.shift && !m.alt && self.confirm.is_none() => Some(*key),
+                _ => None,
+            })
+        });
+        if shortcut == Some(Key::Comma) {
+            self.cursor.held = None;
+            self.preview_click = None;
+            self.settings_open = true;
+        }
+        if shortcut == Some(Key::F) && self.presentation.is_none() {
+            self.settings_open = false;
+            self.enter_presentation(ctx, self.view);
+            return true;
+        }
         let (now, click) = ctx.input(|i| {
             (
                 i.time,
@@ -592,7 +652,9 @@ impl App {
         };
         let full = ctx.input(|i| i.viewport().fullscreen);
         state.entered |= full == Some(true);
-        if double
+        let object = double.then_some(self.visuals.field.clicked_track).flatten();
+        if (double && object.is_none())
+            || matches!(shortcut, Some(Key::Comma | Key::F))
             || ctx.input(|i| i.key_pressed(Key::Escape))
             || self.confirm.is_some()
             || (state.entered && full == Some(false))
@@ -601,12 +663,28 @@ impl App {
                 ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
             }
             self.view = state.previous;
+            self.visuals.clear_pointer();
+            self.visuals.reset_zoom();
+            self.visuals.sync_performance(&self.player);
             self.presentation = None;
             self.preview_click = None;
             ctx.request_repaint();
             return true;
         }
-        if let Some(pos) = click {
+        if let Some(track) = object {
+            if self.song.video_layers.iter().any(|l| l.track == track) {
+                self.visuals.selected = Some(track);
+                self.randomize_visuals(ctx, track, false);
+            }
+        } else if shortcut == Some(Key::R) {
+            let track = self
+                .visuals
+                .selected
+                .filter(|&ch| ch < self.song.tracks.len())
+                .unwrap_or(self.cursor.ch);
+            self.randomize_visuals(ctx, track, true);
+        }
+        if let Some(pos) = click.filter(|_| !double) {
             self.preview_click = Some((self.view, now, pos));
         }
         if ctx.input(|i| i.key_pressed(Key::F8)) {
@@ -622,9 +700,16 @@ impl App {
         }
         ctx.set_cursor_icon(CursorIcon::None);
         CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
-            self.visuals
-                .paint(ui, &self.player, &self.song, ui.max_rect());
+            if let Some(target) = &mut self.target {
+                target.paint(ui, &mut self.visuals, &self.player, &self.song);
+            } else {
+                self.visuals.fullscreen_pointer(ui, ui.max_rect());
+                self.visuals
+                    .paint(ui, &self.player, &self.song, ui.max_rect());
+            }
         });
+        self.visuals.sync_performance(&self.player);
+        self.commit_visual_drag();
         ctx.request_repaint();
         true
     }
@@ -652,12 +737,15 @@ impl App {
                 return;
             }
         }
-        if self.show_presentation(ctx) {
+        if self.mp4.is_none() && self.show_presentation(ctx) {
             self.sync_input();
             self.autosave();
             return;
         }
-        let track_tab = self.view == View::Pattern
+        let initial_settings = self.settings;
+        let track_tab = self.mp4.is_none()
+            && !self.settings_open
+            && self.view == View::Pattern
             && self.confirm.is_none()
             && !ctx.wants_keyboard_input()
             && ctx.input(|i| i.key_pressed(Key::Tab));
@@ -693,6 +781,10 @@ impl App {
                     }
                 });
             });
+        } else if self.mp4.is_some() {
+            self.export_dialog(ctx);
+        } else if self.settings_open {
+            self.settings_dialog(ctx);
         } else if !ctx.wants_keyboard_input() {
             self.keys(ctx);
         }
@@ -707,6 +799,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     self.midi_strip(ui);
+                    self.input.island.strip(ui);
                     if self.job.is_some() {
                         ui.spinner();
                         if let Some(movie) = &self.movie {
@@ -714,6 +807,17 @@ impl App {
                         }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add(
+                            Label::new(
+                                RichText::new(env!("CHASM_BUILD_TIME"))
+                                    .monospace()
+                                    .size(11.)
+                                    .color(MUTED),
+                            )
+                            .extend(),
+                        )
+                        .on_hover_text("Chasm Native build time · local time on the build machine");
+                        ui.add_space(6.);
                         label(
                             ui,
                             format!(
@@ -727,6 +831,7 @@ impl App {
                     });
                 });
             });
+        self.midi_monitor(ctx);
         if !matches!(self.view, View::Video | View::Samples) {
             self.browser_target = None;
         }
@@ -736,7 +841,9 @@ impl App {
                 .min_width(268.)
                 .frame(panel())
                 .show(ctx, |ui| {
-                    self.with_preview(ui, false, |app, ui| app.deck.browser(ui));
+                    self.with_preview(ui, false, |app, ui| {
+                        app.deck.browser(ui, &mut app.settings.import)
+                    });
                 });
         }
         if matches!(self.view, View::Pattern | View::Samples) {
@@ -783,6 +890,9 @@ impl App {
         {
             self.visuals.selected = Some(self.cursor.ch);
         }
+        if self.settings != initial_settings {
+            self.save_settings();
+        }
         // The tracker uses Tab to change tracks. egui also tries to focus a toolbar button.
         self.sync_input();
         self.autosave();
@@ -795,6 +905,20 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_reuses_the_loaded_json_without_a_dialog() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("my song.json");
+        library::save(&path, &Song::blank())?;
+        let mut song = library::load(&path)?;
+        song.bpm = 157.;
+        let destination = save_destination(Some(&path), false).unwrap();
+        assert_eq!(destination, path);
+        library::save(&destination, &song)?;
+        assert_eq!(library::load(&path)?.bpm, 157.);
+        Ok(())
+    }
 
     #[test]
     fn save_dialog_uses_current_project_name_and_folder() {
@@ -838,6 +962,7 @@ mod tests {
         app.song.patterns[0].rows[4][3].note = Some(48);
         app.song.patterns[0].rows[4][3].instrument = 7;
         app.duplicate_pattern();
+        assert_eq!(app.song.order, [0, 1]);
         assert_eq!(
             (
                 app.pattern,
@@ -857,7 +982,52 @@ mod tests {
         assert_eq!(app.song.patterns[0].rows[0][3].note, None);
         app.undo();
         app.undo();
+        assert_eq!(app.song.order, [0]);
         assert_eq!((app.pattern, app.cursor.ch, app.track_sound()), (0, 3, 7));
+    }
+
+    #[test]
+    #[ignore = "Opens the default audio device"]
+    fn settings_and_presentation_shortcuts() {
+        let ctx = Context::default();
+        let mut app = App::new(&ctx);
+        let command = |k| {
+            let mut e = key(k);
+            if let Event::Key { modifiers, .. } = &mut e {
+                *modifiers = Modifiers::COMMAND;
+            }
+            let mut up = e.clone();
+            if let Event::Key { pressed, .. } = &mut up {
+                *pressed = false;
+            }
+            vec![e, up]
+        };
+        draw(&ctx, &mut app, command(Key::Comma));
+        assert!(app.settings_open);
+        draw(&ctx, &mut app, vec![key(Key::Escape)]);
+        assert!(!app.settings_open);
+        for view in [View::Pattern, View::Mixer, View::Order, View::Visuals] {
+            app.view = view;
+            draw(&ctx, &mut app, command(Key::F));
+            assert!(app.presentation.is_some() && app.view == View::Visuals);
+            draw(&ctx, &mut app, command(Key::F));
+            assert!(app.presentation.is_none() && app.view == view);
+        }
+        assert!(!app.dirty);
+        app.replace(Song::blank(), None);
+        app.song.patterns[0].rows[0][1].note = Some(38);
+        app.song.patterns[0].rows[1][4].note = Some(60);
+        let before = serde_json::to_value(&app.song).unwrap();
+        draw(&ctx, &mut app, command(Key::F));
+        draw(&ctx, &mut app, command(Key::R));
+        assert!(app.presentation.is_some());
+        assert_eq!(app.undo.len(), 1);
+        for ch in [1, 4] {
+            assert!(app.song.video_layers.iter().any(|layer| layer.track == ch));
+        }
+        draw(&ctx, &mut app, command(Key::F));
+        draw(&ctx, &mut app, command(Key::Z));
+        assert_eq!(serde_json::to_value(&app.song).unwrap(), before);
     }
 
     #[test]
@@ -892,7 +1062,30 @@ mod tests {
         assert!(app.view == View::Visuals && app.presentation.is_none());
         click(&mut app, corner);
         assert!(app.presentation.is_some());
-        let center = pos2(410., 320.);
+        app.song = Song::blank();
+        app.song.add_video_layer(0);
+        app.song.video_layers[0].scale = 0.4;
+        app.song.video_layers[0].source = LayerSource::Picture;
+        app.song.tracks[0].picture = Some(Still {
+            title: "Test".into(),
+            path: "test.rgba".into(),
+            size: [1, 1],
+            rgba: vec![255; 4].into(),
+            notes_only: false,
+        });
+        let center = pos2(550., 340.);
+        for _ in 0..3 {
+            draw(&ctx, &mut app, vec![Event::PointerMoved(center)]);
+        }
+        click(&mut app, center);
+        click(&mut app, center);
+        assert!(app.presentation.is_some());
+        assert_ne!(
+            app.song.tracks[0].visual_params(LayerSource::Picture),
+            VisualParams::default()
+        );
+        assert_eq!(app.song.video_layers[0].scale, 0.4);
+        let center = pos2(35., 35.);
         click(&mut app, center);
         click(&mut app, center);
         assert!(app.presentation.is_none() && app.view == View::Pattern);
