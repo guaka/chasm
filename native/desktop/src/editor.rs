@@ -47,9 +47,9 @@ const ROW: f32 = 21.;
 const POS: [f32; 6] = [0., 36., 65., 94., 123., 157.];
 #[derive(Default)]
 pub struct Cursor {
-    row: usize,
-    ch: usize,
-    field: usize,
+    pub(super) row: usize,
+    pub(super) ch: usize,
+    pub(super) field: usize,
     anchor: Option<(usize, usize)>,
     digit: Option<u8>,
     scroll: bool,

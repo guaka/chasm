@@ -200,6 +200,10 @@ fn is_asset(name: &str) -> bool {
 
 /// Save audio before replacing the JSON so failed saves preserve the previous project.
 pub fn save(path: &Path, song: &Song) -> Result<()> {
+    write_atomic(path, &serde_json::to_vec(&portable_song(path, song)?)?)
+}
+
+fn portable_song(path: &Path, song: &Song) -> Result<Song> {
     song.validate()?;
     let mut portable = song.clone();
     let dir = parent(path).join("samples");
@@ -231,12 +235,17 @@ pub fn save(path: &Path, song: &Song) -> Result<()> {
         }
         sample.path.clone_from(&written[&sample.path]);
     }
-    write_atomic(path, &serde_json::to_vec(&portable)?)
+    Ok(portable)
 }
 
 pub fn load(path: &Path) -> Result<Song> {
     let json = read(path)?;
-    let mut song = Song::from_json(std::str::from_utf8(&json)?)?;
+    let song = Song::from_json(std::str::from_utf8(&json)?)?;
+    hydrate(path, song)
+}
+
+fn hydrate(path: &Path, mut song: Song) -> Result<Song> {
+    song.validate()?;
     let root = parent(path).canonicalize()?;
     let mut decoded = HashMap::new();
     let mut frames = 0;
@@ -281,3 +290,46 @@ pub fn load(path: &Path) -> Result<Song> {
 
 #[cfg(test)]
 mod tests;
+
+/// Keep the session separate from explicit project saves. The JSON is committed
+/// only after its content-addressed samples are in the same private directory.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EditorState {
+    pub pattern: usize,
+    pub instrument: usize,
+    pub track: usize,
+    pub row: usize,
+    pub field: usize,
+    pub octave: u8,
+    pub step: usize,
+    pub follow: bool,
+    pub song_mode: bool,
+    pub project: Option<PathBuf>,
+    pub dirty: bool,
+}
+#[derive(Serialize, Deserialize)]
+struct Session {
+    song: Song,
+    editor: EditorState,
+}
+
+pub fn session_path() -> Result<PathBuf> {
+    Ok(dirs::data_local_dir()
+        .context("No app data directory")?
+        .join("Chasm/session/last.json"))
+}
+
+pub fn save_session(path: &Path, song: &Song, editor: EditorState) -> Result<()> {
+    let state = Session {
+        song: portable_song(path, song)?,
+        editor,
+    };
+    write_atomic(path, &serde_json::to_vec(&state)?)
+}
+pub fn load_session(path: &Path) -> Result<Option<(Song, EditorState)>> {
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let state: Session = serde_json::from_slice(&read(path)?)?;
+    Ok(Some((hydrate(path, state.song)?, state.editor)))
+}

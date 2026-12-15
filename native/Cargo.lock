@@ -596,6 +596,7 @@ dependencies = [
  "chasm-midi",
  "eframe",
  "rfd",
+ "tempfile",
 ]
 
 [[package]]

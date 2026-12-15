@@ -161,3 +161,39 @@ fn compressed_formats() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn session_owns_sample_audio_and_preserves_last_good_snapshot() -> Result<()> {
+    let tmp = tempdir()?;
+    let path = tmp.path().join("session/last.json");
+    let state = EditorState {
+        pattern: 1,
+        track: 6,
+        instrument: 6,
+        row: 12,
+        field: 0,
+        octave: 3,
+        step: 4,
+        follow: false,
+        song_mode: true,
+        project: None,
+        dirty: true,
+    };
+    assert!(load_session(&path)?.is_none());
+    let mut song = Song::default();
+    {
+        let cache = tempdir()?;
+        song.instruments[6].sample = Some(fetch_in(cache.path(), &fixture(cache.path())?)?);
+        save_session(&path, &song, state.clone())?;
+    }
+    song.bpm = 180.;
+    assert!(save_session(&path, &song, state.clone()).is_err());
+    let (restored, editor) = load_session(&path)?.unwrap();
+    assert_eq!(restored.bpm, 125.);
+    assert_eq!(editor, state);
+    assert_eq!(
+        restored.instruments[6].sample.as_ref().unwrap().pcm[1],
+        0.25
+    );
+    Ok(())
+}

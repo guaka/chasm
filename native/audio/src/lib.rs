@@ -33,6 +33,7 @@ enum Command {
 struct Metrics {
     position: AtomicUsize,
     peak: AtomicU32,
+    tracks: [AtomicU32; engine::MAX_TRACKS],
     errors: AtomicUsize,
 }
 
@@ -196,6 +197,13 @@ impl Runtime {
             }
         }
         self.metrics.peak.store(peak.to_bits(), Relaxed);
+        // Update once per block with instant attack and an exponential falloff.
+        let decay = (-8. * buffer.len() as f32 / (channels as f32 * self.rate as f32)).exp();
+        for (meter, peak) in self.metrics.tracks.iter().zip(&mut self.mixer.peaks) {
+            let previous = f32::from_bits(meter.load(Relaxed));
+            meter.store(peak.max(previous * decay).to_bits(), Relaxed);
+            *peak = 0.;
+        }
     }
 
     fn fallback(mut self) {
@@ -344,6 +352,9 @@ impl Player {
     pub fn meter(&self) -> f32 {
         f32::from_bits(self.metrics.peak.load(Relaxed))
     }
+    pub fn track_meter(&self, track: usize) -> f32 {
+        f32::from_bits(self.metrics.tracks[track].load(Relaxed))
+    }
     pub fn xruns(&self) -> usize {
         self.metrics.errors.load(Relaxed)
     }
@@ -434,9 +445,13 @@ mod tests {
         assert!(out[6000] > out[6001] && out[6001] > 0.);
         assert_eq!(out[6000], out[6002]);
         assert!(out[12001..].iter().all(|&x| x == 0.));
+        assert!(player.track_meter(0) > 0.);
+        assert_eq!(player.track_meter(1), 0.);
+        let peak = player.track_meter(0);
         player.stop();
         rt.fill(&mut out, 1, Duration::ZERO);
         assert_eq!(player.position(), None);
+        assert!(player.track_meter(0) < peak);
         assert!(out.iter().all(|&x| x == 0.));
     }
 

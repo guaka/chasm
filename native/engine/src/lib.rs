@@ -142,6 +142,8 @@ impl Default for FilterEnvelope {
 pub struct Instrument {
     #[serde(default)]
     pub filter_env: FilterEnvelope,
+    #[serde(default)]
+    pub sample_filter: bool,
     pub name: String,
     pub kind: Kind,
     pub sample: Option<Sample>,
@@ -166,6 +168,7 @@ impl Default for Instrument {
     fn default() -> Self {
         Self {
             filter_env: FilterEnvelope::default(),
+            sample_filter: false,
             name: "Analog".into(),
             kind: Kind::Analog,
             sample: None,

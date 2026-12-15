@@ -192,6 +192,15 @@ impl Voice {
         }
     }
 
+    fn lowpass(&mut self, sig: f32, t: f32, inst: &Instrument, modulation: f32) -> f32 {
+        let e = &inst.filter_env;
+        self.filter_level = self.envelope(t, e.attack, e.decay, e.sustain, e.release, true);
+        let sweep = (e.depth * self.filter_level).exp2();
+        let cutoff = (inst.cutoff * modulation * sweep).clamp(20., 0.43 * self.hz);
+        let q = 0.65 + inst.resonance * 8.;
+        self.filter.tick(&[sig, cutoff, q].into())[0].tanh()
+    }
+
     pub fn render(&mut self, instruments: &[Instrument]) -> f32 {
         let Some(inst) = self.instrument.and_then(|id| instruments.get(id)) else {
             return 0.;
@@ -216,7 +225,14 @@ impl Voice {
             return 0.;
         }
         let raw = match inst.kind {
-            Kind::Sampler => self.sample(inst, ratio),
+            Kind::Sampler => {
+                let dry = self.sample(inst, ratio);
+                if inst.sample_filter {
+                    self.lowpass(dry, t, inst, 1.)
+                } else {
+                    dry
+                }
+            }
             Kind::Analog | Kind::Acid => {
                 let target = (261.62555 * ratio).min(self.hz * 0.42);
                 if self.pitch_hz == 0. || inst.kind == Kind::Analog {
@@ -232,12 +248,7 @@ impl Voice {
                         .filter_mono(self.pitch_hz * (inst.detune / 1200.).exp2());
                     (0.6 * a + 0.4 * b, 1. + inst.lfo * (TAU * 4. * t).sin())
                 };
-                let e = &inst.filter_env;
-                self.filter_level = self.envelope(t, e.attack, e.decay, e.sustain, e.release, true);
-                let sweep = (e.depth * self.filter_level).exp2();
-                let cutoff = (inst.cutoff * env * sweep).clamp(20., 0.43 * self.hz);
-                let q = 0.65 + inst.resonance * 8.;
-                self.filter.tick(&[sig, cutoff, q].into())[0].tanh()
+                self.lowpass(sig, t, inst, env)
             }
             Kind::Midi => 0.,
             other => self.drum(other, t, ratio),
@@ -312,5 +323,55 @@ mod tests {
             assert_eq!(v.filter_level, 0.);
             assert!(v.amplitude > 0.9);
         }
+    }
+}
+
+#[cfg(test)]
+mod sampler_tests {
+    use super::*;
+    use engine::Sample;
+    #[test]
+    fn sampler_sweep_and_bypass() {
+        let mut inst = Instrument::preset(Kind::Sampler);
+        inst.sample = Some(Sample {
+            rate: 48000,
+            pcm: (0..4800)
+                .map(|n| (TAU * 2000. * n as f32 / 48000.).sin() * 0.5)
+                .collect(),
+            ..Default::default()
+        });
+        inst.cutoff = 160.;
+        inst.resonance = 0.;
+        inst.filter_env.depth = 5.;
+        inst.filter_env.attack = 0.;
+        inst.filter_env.decay = 0.02;
+        inst.filter_env.sustain = 0.;
+        let energy = |inst: &Instrument| {
+            let mut v = Voice::new(48000);
+            v.start(
+                Cell {
+                    note: Some(60),
+                    ..Default::default()
+                },
+                inst,
+            );
+            let mut bands = [0.; 2];
+            for n in 0..2400 {
+                let x = v.render(std::slice::from_ref(inst));
+                if n < 240 {
+                    bands[0] += x * x;
+                }
+                if n >= 2160 {
+                    bands[1] += x * x;
+                }
+            }
+            bands
+        };
+        let dry = energy(&inst);
+        assert!((dry[0] - dry[1]).abs() < 0.001);
+        inst.sample_filter = true;
+        let wet = energy(&inst);
+        assert!(wet[0] > wet[1] * 100.);
+        assert!(wet[1] < dry[1] * 0.01);
     }
 }

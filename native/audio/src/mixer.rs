@@ -129,6 +129,7 @@ impl Lane {
 }
 
 pub(crate) struct Mixer {
+    pub peaks: [f32; MAX_TRACKS],
     lanes: Vec<Lane>,
     aux: [Insert; 2],
     audible: [bool; MAX_TRACKS],
@@ -139,6 +140,7 @@ pub(crate) struct Mixer {
 impl Mixer {
     pub fn new(song: &Song, rate: u32) -> Self {
         let mut mixer = Self {
+            peaks: [0.; MAX_TRACKS],
             lanes: (0..MAX_TRACKS).map(|_| Lane::new(rate)).collect(),
             aux: [Insert::new(rate), Insert::new(rate)],
             audible: [false; MAX_TRACKS],
@@ -196,6 +198,7 @@ impl Mixer {
         for (i, (track, lane)) in song.tracks.iter().zip(&mut self.lanes).enumerate() {
             if self.audible[i] {
                 let s = lane.render(track, song, &mut sends);
+                self.peaks[i] = self.peaks[i].max(s[0].abs()).max(s[1].abs());
                 stereo[0] += s[0];
                 stereo[1] += s[1];
             }

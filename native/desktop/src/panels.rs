@@ -167,21 +167,11 @@ impl App {
                 )
                 .changed();
             match i.kind {
-                Kind::Analog | Kind::Acid => {
-                    edit |= ui
-                        .add(
-                            Slider::new(&mut i.cutoff, 20.0..=20000.)
-                                .logarithmic(true)
-                                .text("Cutoff")
-                                .suffix(" Hz"),
-                        )
-                        .changed();
-                    edit |= slider(ui, "Resonance", &mut i.resonance, 1.);
-                    if i.kind == Kind::Analog {
-                        edit |= slider(ui, "Detune ¢", &mut i.detune, 100.);
-                        edit |= slider(ui, "LFO", &mut i.lfo, 1.);
-                    }
+                Kind::Analog => {
+                    edit |= slider(ui, "Detune ¢", &mut i.detune, 100.);
+                    edit |= slider(ui, "LFO", &mut i.lfo, 1.);
                 }
+                Kind::Acid => {}
                 Kind::Sampler => {
                     if let Some(s) = &i.sample {
                         ui.colored_label(AQUA, &s.title);
@@ -208,20 +198,38 @@ impl App {
             }
             if matches!(i.kind, Kind::Analog | Kind::Acid | Kind::Sampler) {
                 ui.separator();
-                if matches!(i.kind, Kind::Analog | Kind::Acid) {
-                    label(ui, "FILTER ENVELOPE");
-                    let e = &mut i.filter_env;
-                    edit|=ui.add(Slider::new(&mut e.depth,-6.0..=6.).text("Depth").suffix(" oct").step_by(0.05)).on_hover_text("Positive opens the filter, negative closes it. Zero bypasses this envelope.").changed();
-                    edit |= envelope(
-                        ui,
-                        PEACH,
-                        &mut e.attack,
-                        &mut e.decay,
-                        &mut e.sustain,
-                        &mut e.release,
-                    );
-                    ui.separator();
+                if i.kind == Kind::Sampler {
+                    edit |= ui
+                        .checkbox(&mut i.sample_filter, "Low-pass filter")
+                        .changed();
                 }
+                let mut filter_edit = false;
+                filter_edit |= ui
+                    .add(
+                        Slider::new(&mut i.cutoff, 20.0..=20000.)
+                            .logarithmic(true)
+                            .text("Cutoff")
+                            .suffix(" Hz"),
+                    )
+                    .changed();
+                filter_edit |= slider(ui, "Resonance", &mut i.resonance, 1.);
+
+                label(ui, "FILTER ENVELOPE");
+                let e = &mut i.filter_env;
+                filter_edit|=ui.add(Slider::new(&mut e.depth,-6.0..=6.).text("Depth").suffix(" oct").step_by(0.05)).on_hover_text("Positive opens the filter, negative closes it. Zero bypasses this envelope.").changed();
+                filter_edit |= envelope(
+                    ui,
+                    PEACH,
+                    &mut e.attack,
+                    &mut e.decay,
+                    &mut e.sustain,
+                    &mut e.release,
+                );
+                if filter_edit && i.kind == Kind::Sampler {
+                    i.sample_filter = true;
+                }
+                edit |= filter_edit;
+                ui.separator();
                 label(ui, "AMP ENVELOPE");
                 edit |= envelope(
                     ui,
@@ -248,98 +256,6 @@ impl App {
             }
         }
         if edit {
-            self.change();
-        }
-    }
-
-    pub fn mixer(&mut self, ui: &mut Ui) {
-        let mut changed = false;
-        ui.horizontal(|ui| {
-            label(ui, "MASTER");
-            changed |= slider(ui, "", &mut self.song.master, 1.);
-            ui.separator();
-            ui.colored_label(AQUA, "A   Delay");
-            ui.colored_label(PEACH, "B   Reverb");
-            label(ui, "Stereo output  /  limiter");
-        });
-        ui.separator();
-        ScrollArea::both().show(ui, |ui| {
-            ui.horizontal_top(|ui| {
-                for (n, t) in self.song.tracks.iter_mut().enumerate() {
-                    panel().show(ui, |ui| {
-                        ui.set_width(178.);
-                        ui.spacing_mut().slider_width = 100.;
-                        ui.push_id(n, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.colored_label(LIME, format!("{n:02X}"));
-                                changed |= ui
-                                    .add(
-                                        TextEdit::singleline(&mut t.name)
-                                            .char_limit(16)
-                                            .desired_width(120.),
-                                    )
-                                    .changed();
-                            });
-                            ui.horizontal(|ui| {
-                                changed |= ui.toggle_value(&mut t.mute, "Mute").changed();
-                                changed |= ui.toggle_value(&mut t.solo, "Solo").changed();
-                            });
-                            ui.separator();
-                            label(ui, "VOLUME");
-                            changed |= slider(ui, "", &mut t.volume, 1.);
-                            label(ui, "PAN");
-                            changed |= ui.add(Slider::new(&mut t.pan, -1.0..=1.)).changed();
-                            ui.separator();
-                            label(ui, "SENDS");
-                            changed |= slider(ui, "A", &mut t.sends[0], 1.);
-                            changed |= slider(ui, "B", &mut t.sends[1], 1.);
-                            ui.separator();
-                            label(ui, "INSERT CHAIN");
-                            let mut remove = None;
-                            for (slot, e) in t.effects.iter_mut().enumerate() {
-                                ui.horizontal(|ui| {
-                                    ComboBox::from_id_salt(slot)
-                                        .selected_text(format!("{:?}", e.kind))
-                                        .show_ui(ui, |ui| {
-                                            for fx in [
-                                                FxKind::Delay,
-                                                FxKind::Reverb,
-                                                FxKind::Filter,
-                                                FxKind::Chorus,
-                                                FxKind::Distortion,
-                                            ] {
-                                                changed |= ui
-                                                    .selectable_value(
-                                                        &mut e.kind,
-                                                        fx,
-                                                        format!("{fx:?}"),
-                                                    )
-                                                    .changed();
-                                            }
-                                        });
-                                    if ui.small_button("×").clicked() {
-                                        remove = Some(slot);
-                                    }
-                                });
-                                changed |= slider(ui, "", &mut e.amount, 1.);
-                            }
-                            if let Some(j) = remove {
-                                t.effects.remove(j);
-                                changed = true;
-                            }
-                            if t.effects.len() < 4 && ui.button("+ Insert").clicked() {
-                                t.effects.push(Effect {
-                                    kind: FxKind::Delay,
-                                    amount: 0.25,
-                                });
-                                changed = true;
-                            }
-                        });
-                    });
-                }
-            });
-        });
-        if changed {
             self.change();
         }
     }

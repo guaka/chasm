@@ -1,6 +1,6 @@
 # Chasm Native
 
-A keyboard-driven desktop tracker for internal audio and external MIDI. The Rust workspace runs independently of the web pages. It opens on **Glass Circuit**, a two-pattern demo that needs no samples, network connection or MIDI device.
+A keyboard-driven desktop tracker for internal audio and external MIDI. The Rust workspace runs independently of the web pages. On first launch it opens on **Glass Circuit**, a two-pattern demo that needs no samples, network connection or MIDI device.
 
 ## Run on macOS
 
@@ -26,7 +26,7 @@ The script generates the icon from the repository favicon and uses a local ad-ho
 3. On track 03 the Acid preset responds to slide and accent. Try Z, X and V. Set a note off with the semicolon key.
 4. Choose instrument 06 in the right bank. Press **F4**, search Openverse or select a local file, click a result to audition, then click **Load into 06**. This changes every event that uses instrument 06. Return to **F2** and enter C-4 on track 06 for original speed.
 5. For hardware, choose instrument 07, select a MIDI output and channel, and optionally set a program. **Test** auditions the instrument. Add notes on track 07. Clock goes to assigned outputs when enabled. The app can drive external devices even if the default audio output fails to open.
-6. **F3** opens the mixer. Scroll horizontally for more tracks. Add up to four inserts per lane. Send A feeds a tempo-synced delay and B feeds a room reverb.
+6. **F3** opens the mixer. Click a track name or FX cell to edit its insert chain. Use the arrows to reorder up to four effects. Drag volume, pan or sends and double-click to reset. Track meters show post-fader internal audio. Send A feeds a tempo-synced delay and B feeds a room reverb.
 7. **F6** creates or duplicates patterns. Select a pattern and append it to the song, reorder positions with arrows or use Repeat. **WAV** renders one pass through the order and two seconds of release into a stereo 48 kHz, 16-bit file. Audio from external hardware is excluded.
 
 ### Editor reference
@@ -57,9 +57,13 @@ Track, instrument, row and pattern IDs are hexadecimal and start at 00. Type two
 
 ### Filter envelope
 
-Select Analog or Acid in the instrument panel. Filter Depth is measured in octaves. Positive values raise cutoff, negative values lower it, and zero leaves the original sound unchanged. The orange envelope has its own attack, decay, sustain and release. On Acid it modulates the existing accent sweep. Slides keep the envelope running.
+Select Analog, Acid or Sampler in the instrument panel. Samples play dry by default. Moving cutoff, resonance or the filter envelope enables the sampler low-pass filter. Uncheck it to bypass without losing settings. The sample browser auditions the raw file. Use Test in the instrument panel to audition the processed sound. Filter Depth is measured in octaves. Positive values raise cutoff, negative values lower it, and zero leaves the original sound unchanged. The orange envelope has its own attack, decay, sustain and release. On Acid it modulates the existing accent sweep. Slides keep the envelope running.
 
 Try a cutoff of 350 Hz, depth +4, a short attack, 0.28 s decay and 0.2 sustain. Set the amp release longer than the filter release to hear the entire sweep after note off.
+
+## Session restore
+
+Chasm periodically saves edits in the background and flushes the latest state on close. Reopening restores patterns, instruments, mixer settings, order, tempo, MIDI routes, cursor and step size with playback stopped. The local snapshot and its sample copies live in `~/Library/Application Support/Chasm/session/` on macOS. This is a single last session. Use **Save** for separate projects before starting a new one. Autosave leaves your explicitly saved project files unchanged.
 
 ## Samples and projects
 

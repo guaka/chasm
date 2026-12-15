@@ -311,10 +311,18 @@ impl App {
         if let Some(sample) = assign {
             self.remember();
             self.status = format!("Loaded {} into {:02X}", sample.title, self.instrument);
+            let previous = &self.song.instruments[self.instrument];
+            let mut preset = Instrument::preset(Kind::Sampler);
+            if previous.kind == Kind::Sampler {
+                preset.sample_filter = previous.sample_filter;
+                preset.filter_env = previous.filter_env.clone();
+                preset.cutoff = previous.cutoff;
+                preset.resonance = previous.resonance;
+            }
             self.song.instruments[self.instrument] = Instrument {
                 name: sample.title.chars().take(24).collect(),
                 sample: Some(sample),
-                ..Instrument::preset(Kind::Sampler)
+                ..preset
             };
             self.change();
         }

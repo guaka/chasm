@@ -2,8 +2,10 @@ use eframe::egui::{self, *};
 use engine::*;
 use std::{path::PathBuf, sync::mpsc, time::Duration};
 mod editor;
+mod mixer;
 mod panels;
 mod samples;
+mod session;
 use editor::Cursor;
 use samples::Browser;
 
@@ -33,7 +35,7 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Chasm Native",
         options,
-        Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))),
+        Box::new(|cc| Ok(Box::new(App::resume(&cc.egui_ctx)))),
     )
 }
 
@@ -74,7 +76,8 @@ struct App {
     revision: u64,
     dirty: bool,
     confirm: Option<&'static str>,
-    allow_close: bool,
+    session: session::Autosave,
+    mixer_track: usize,
 }
 impl App {
     fn new(ctx: &Context) -> Self {
@@ -121,7 +124,8 @@ impl App {
             revision: 0,
             dirty: false,
             confirm: None,
-            allow_close: false,
+            session: Default::default(),
+            mixer_track: 0,
         }
     }
     fn change(&mut self) {
@@ -219,6 +223,8 @@ impl App {
             |p| format!("Opened {}", p.display()),
         );
         self.song = song;
+        self.mixer_track = 0;
+        self.revision += 1;
         self.cursor = Cursor::default();
         self.undo.clear();
         self.clip.clear();
@@ -234,7 +240,7 @@ impl App {
             self.status = "Wait for the current operation to finish".into();
             return;
         }
-        if matches!(action, "New" | "Open" | "Close") && self.dirty {
+        if matches!(action, "New" | "Open") && self.dirty {
             self.confirm = Some(action);
             return;
         }
@@ -244,7 +250,7 @@ impl App {
         let dialog = rfd::FileDialog::new();
         match action {
             "New" => self.replace(Song::blank(), None),
-            "Close" => self.allow_close = true,
+
             "Open" => {
                 if let Some(path) = dialog.add_filter("Chasm", &["json"]).pick_file() {
                     let revision = self.revision;
@@ -391,6 +397,11 @@ impl App {
     }
 }
 impl eframe::App for App {
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        if let Err(e) = self.flush_session() {
+            eprintln!("Session save failed: {e:#}");
+        }
+    }
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.draw(ctx);
     }
@@ -403,15 +414,18 @@ impl App {
         } else {
             70
         }));
-        if ctx.input(|i| i.viewport().close_requested())
-            && !self.allow_close
-            && (self.dirty || self.job.is_some())
-        {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.file("Close");
-        }
-        if self.allow_close {
-            ctx.send_viewport_cmd(ViewportCommand::Close);
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if self.job.is_some() {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.status = "Wait for the current operation to finish before closing".into();
+            } else if let Err(e) = self.flush_session() {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.status =
+                    format!("Session save failed. Save your project before closing. {e:#}");
+                self.confirm = Some("Close without restoring");
+            } else {
+                return;
+            }
         }
         let track_tab = self.view == View::Pattern
             && self.confirm.is_none()
@@ -422,17 +436,30 @@ impl App {
         }
         if let Some(action) = self.confirm {
             egui::Modal::new(Id::new("confirm")).show(ctx, |ui| {
-                ui.heading("Discard unsaved changes?");
+                ui.heading(if action == "Close without restoring" {
+                    "Session save failed. Close anyway?"
+                } else {
+                    "Discard unsaved changes?"
+                });
                 ui.horizontal(|ui| {
                     if ui.button("Cancel").clicked() {
                         self.confirm = None;
                     }
                     if ui
-                        .button(format!("Discard and {}", action.to_lowercase()))
+                        .button(if action == "Close without restoring" {
+                            "Close without saving".into()
+                        } else {
+                            format!("Discard and {}", action.to_lowercase())
+                        })
                         .clicked()
                     {
                         self.confirm = None;
-                        self.run_action(action);
+                        if action == "Close without restoring" {
+                            self.session = Default::default();
+                            ctx.send_viewport_cmd(ViewportCommand::Close);
+                        } else {
+                            self.run_action(action);
+                        }
                     }
                 });
             });
@@ -484,6 +511,7 @@ impl App {
                 View::Help => panels::help(ui),
             });
         // The tracker uses Tab to change tracks. egui also tries to focus a toolbar button.
+        self.autosave();
         if track_tab {
             ctx.memory_mut(|m| m.stop_text_input());
         }
