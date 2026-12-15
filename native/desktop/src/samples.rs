@@ -313,6 +313,7 @@ impl App {
             self.status = format!("Loaded {} into {:02X}", sample.title, self.instrument);
             let previous = &self.song.instruments[self.instrument];
             let mut preset = Instrument::preset(Kind::Sampler);
+            video::inherit_media(&mut preset, previous.clone());
             if previous.kind == Kind::Sampler {
                 preset.sample_filter = previous.sample_filter;
                 preset.filter_env = previous.filter_env.clone();

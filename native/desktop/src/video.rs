@@ -1,0 +1,472 @@
+use super::*;
+use library::video::{self, Clip, FPS, FRAME, HEIGHT, WIDTH};
+
+enum ResultData {
+    List(Vec<Clip>, bool, u32),
+    Loaded(Box<(Video, Sample)>),
+}
+
+pub struct Deck {
+    query: String,
+    searched: String,
+    page: u32,
+    more: bool,
+    results: Vec<Clip>,
+    job: Option<mpsc::Receiver<anyhow::Result<ResultData>>>,
+    message: String,
+    candidate: Option<Box<(Video, Sample)>>,
+    audition: bool,
+    texture: Option<TextureHandle>,
+    current: Option<(String, usize)>,
+}
+impl Default for Deck {
+    fn default() -> Self {
+        Self {
+            query: "waves".into(),
+            searched: String::new(),
+            page: 0,
+            more: false,
+            results: vec![],
+            job: None,
+            message: "CC0, CC BY and CC BY-SA  ·  Up to 6s".into(),
+            candidate: None,
+            audition: false,
+            texture: None,
+            current: None,
+        }
+    }
+}
+impl Deck {
+    fn run(&mut self, work: impl FnOnce() -> anyhow::Result<ResultData> + Send + 'static) {
+        let (tx, rx) = mpsc::channel();
+        self.job = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(work());
+        });
+    }
+    fn poll(&mut self) {
+        let Some(rx) = &self.job else { return };
+        let result = match rx.try_recv() {
+            Ok(x) => x,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(_) => Err(anyhow::anyhow!("Video worker stopped")),
+        };
+        self.job = None;
+        match result {
+            Err(e) => self.message = format!("{e:#}"),
+            Ok(ResultData::List(list, more, page)) => {
+                self.page = page;
+                self.more = more;
+                self.results = list;
+                self.message = if self.results.is_empty() {
+                    "No matching CC videos on this page.".into()
+                } else {
+                    "Shortest first  ·  First 6s".into()
+                };
+            }
+            Ok(ResultData::Loaded(media)) => {
+                self.message = if media.1.format.contains("silent") {
+                    "Silent clip · no audio stream".into()
+                } else {
+                    "Ready to preview".into()
+                };
+                self.candidate = Some(media);
+                self.audition = false;
+            }
+        }
+    }
+    pub(super) fn browser(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.heading("Clips");
+            if ui
+                .add_enabled(self.job.is_none(), Button::new("Open local…"))
+                .clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Video", &["mp4", "mov", "webm", "mkv", "ogv"])
+                    .pick_file()
+            {
+                self.message = "Decoding…".into();
+                self.run(move || Ok(ResultData::Loaded(Box::new(video::load_local(&path)?))));
+            }
+        });
+        label(ui, "Wikimedia Commons   /   video");
+        let mut request = None;
+        ui.add_enabled_ui(self.job.is_none(), |ui| {
+            ui.horizontal(|ui| {
+                let query = ui.add(TextEdit::singleline(&mut self.query).desired_width(183.));
+                if accent(ui, "Search")
+                    || query.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
+                {
+                    self.searched = self.query.clone();
+                    request = Some(0);
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.add_enabled(self.page > 0, Button::new("‹")).clicked() {
+                    request = Some(self.page - 1);
+                }
+                label(ui, format!("Page {}", self.page + 1));
+                if ui.add_enabled(self.more, Button::new("›")).clicked() {
+                    request = Some(self.page + 1);
+                }
+                if self.job.is_some() {
+                    ui.spinner();
+                }
+            });
+        });
+        if let Some(page) = request {
+            let term = self.searched.clone();
+            self.message = "Searching…".into();
+            self.run(move || {
+                let (list, more) = video::search(&term, page)?;
+                Ok(ResultData::List(list, more, page))
+            });
+        }
+        label(ui, &self.message);
+        let mut pick = None;
+        ScrollArea::vertical()
+            .id_salt(("videos", self.page))
+            .show(ui, |ui| {
+                for clip in &self.results {
+                    ui.separator();
+                    let active = self
+                        .candidate
+                        .as_ref()
+                        .is_some_and(|v| v.0.page == clip.page);
+                    let title = RichText::new(format!("▶  {}", clip.title)).color(if active {
+                        LIME
+                    } else {
+                        Color32::WHITE
+                    });
+                    if ui
+                        .add_enabled(
+                            self.job.is_none(),
+                            Button::new(title).frame(false).truncate(),
+                        )
+                        .on_hover_text(&clip.title)
+                        .clicked()
+                    {
+                        pick = Some(clip.clone());
+                    }
+                    ui.horizontal(|ui| {
+                        label(ui, format!("{:.1}s", clip.seconds));
+                        ui.hyperlink_to(&clip.license, &clip.license_url);
+                        ui.hyperlink_to("Source ↗", &clip.page);
+                    });
+                    ui.add(
+                        Label::new(RichText::new(&clip.creator).small().color(MUTED)).truncate(),
+                    )
+                    .on_hover_text(&clip.creator);
+                }
+            });
+        if let Some(clip) = pick {
+            self.message = "Decoding video and sound…".into();
+            self.run(move || Ok(ResultData::Loaded(Box::new(video::load_clip(&clip)?))));
+        }
+    }
+
+    pub(super) fn monitor(&mut self, ui: &mut Ui, player: &audio::Player, song: &Song, id: usize) {
+        self.screen(ui, player, song, id, ui.available_width() * 9. / 16., false);
+    }
+
+    fn screen(
+        &mut self,
+        ui: &mut Ui,
+        player: &audio::Player,
+        song: &Song,
+        id: usize,
+        height: f32,
+        browser: bool,
+    ) {
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+        let p = ui.painter_at(r);
+        p.rect_filled(r, 5., Color32::BLACK);
+        let source = if browser && let Some(media) = &self.candidate {
+            let frame = if self.audition {
+                player.preview_position().unwrap_or(0) * FPS / 48000
+            } else {
+                0
+            };
+            Some((&media.0, frame, 1.))
+        } else {
+            let (idx, frame) = player
+                .video_frame()
+                .unwrap_or((id, song.instruments[id].video_start as usize));
+            song.instruments
+                .get(idx)
+                .and_then(|i| i.video.as_ref().map(|v| (v, frame, i.video_blend)))
+        };
+        let Some((video, frame, blend)) = source else {
+            p.text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                "Select a clip or trigger a video note",
+                FontId::monospace(14.),
+                MUTED,
+            );
+            return;
+        };
+        let count = video.pixels.len() / FRAME;
+        if count == 0 {
+            return;
+        }
+        let frame = frame.min(count - 1);
+        if self
+            .current
+            .as_ref()
+            .is_none_or(|(path, f)| path != &video.path || *f != frame)
+        {
+            let image = ColorImage::from_rgb(
+                [WIDTH, HEIGHT],
+                &video.pixels[frame * FRAME..(frame + 1) * FRAME],
+            );
+            if let Some(texture) = &mut self.texture {
+                texture.set(image, TextureOptions::LINEAR);
+            } else {
+                self.texture = Some(
+                    ui.ctx()
+                        .load_texture("video", image, TextureOptions::LINEAR),
+                );
+            }
+            self.current = Some((video.path.clone(), frame));
+        }
+        let size = vec2(WIDTH as f32, HEIGHT as f32);
+        p.image(
+            self.texture.as_ref().unwrap().id(),
+            Rect::from_center_size(
+                r.center(),
+                size * (r.width() / size.x).min(r.height() / size.y),
+            ),
+            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+            Color32::from_white_alpha((blend * 255.) as u8),
+        );
+        p.rect_filled(
+            Rect::from_min_size(
+                r.left_bottom() - vec2(0., 2.),
+                vec2(r.width() * (frame + 1) as f32 / count as f32, 2.),
+            ),
+            0.,
+            AQUA,
+        );
+    }
+}
+
+pub(super) fn inherit_media(i: &mut Instrument, old: Instrument) {
+    i.video = old.video;
+    i.video_start = old.video_start;
+    i.video_end = old.video_end;
+    i.video_loop = old.video_loop;
+    i.video_reverse = old.video_reverse;
+    i.video_beats = old.video_beats;
+    i.video_pitch = old.video_pitch;
+    i.video_blend = old.video_blend;
+    (i.sample, i.video_audio) = if (i.kind == Kind::Video) != (old.kind == Kind::Video) {
+        (old.video_audio, old.sample)
+    } else {
+        (old.sample, old.video_audio)
+    };
+}
+
+fn assign(i: &mut Instrument, video: Video, sample: Sample, with_audio: bool) {
+    if with_audio && i.kind != Kind::Video {
+        let previous = std::mem::replace(i, Instrument::preset(Kind::Video));
+        i.channel = previous.channel;
+        i.device = previous.device;
+        i.program = previous.program;
+        i.video_audio = previous.sample;
+    }
+    if i.kind == Kind::Video {
+        i.name = video.title.chars().take(24).collect();
+        i.sample = Some(sample);
+    } else {
+        i.video_audio = Some(sample);
+    }
+    i.video_start = 0;
+    i.video_end = (video.pixels.len() / FRAME) as u16;
+    i.video = Some(video);
+}
+
+fn credit(ui: &mut Ui, v: &Video) {
+    ui.horizontal_wrapped(|ui| {
+        if v.page.starts_with("https://") {
+            ui.hyperlink_to("Source", &v.page);
+        }
+        if v.license_url.starts_with("https://") {
+            ui.hyperlink_to(&v.license, &v.license_url);
+        }
+        if ui.button("Copy credit").clicked() {
+            ui.ctx().copy_text(format!(
+                "{} — {} · {} {} · {} (excerpt)",
+                v.title, v.creator, v.license, v.license_url, v.page
+            ));
+        }
+    });
+}
+pub(super) fn controls(ui: &mut Ui, i: &mut Instrument, frame: Option<usize>) -> bool {
+    let Some(v) = i.video.as_ref() else {
+        label(ui, "Choose a clip in F9");
+        return false;
+    };
+    ui.add(Label::new(RichText::new(&v.title).color(AQUA)).truncate())
+        .on_hover_text(&v.creator);
+    let count = (v.pixels.len() / FRAME) as u16;
+    if count == 0 {
+        return false;
+    }
+    let mut edit = false;
+    ui.horizontal_wrapped(|ui| {
+        edit |= ui.checkbox(&mut i.video_loop, "Loop").changed();
+        edit |= ui.checkbox(&mut i.video_reverse, "Reverse").changed();
+        label(
+            ui,
+            format!("Frame {:03}", frame.unwrap_or(i.video_start as usize)),
+        );
+    });
+    ui.horizontal_wrapped(|ui| {
+        for (n, name) in [(0, "Free"), (2, "2 beats"), (4, "4"), (8, "8"), (16, "16")] {
+            edit |= ui.selectable_value(&mut i.video_beats, n, name).changed();
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        let mut end = if i.video_end == 0 { count } else { i.video_end };
+        edit |= ui
+            .add(
+                DragValue::new(&mut i.video_start)
+                    .range(0..=end - 1)
+                    .prefix("In "),
+            )
+            .changed();
+        if ui
+            .add(
+                DragValue::new(&mut end)
+                    .range(i.video_start + 1..=count)
+                    .prefix("Out "),
+            )
+            .changed()
+        {
+            i.video_end = end;
+            edit = true;
+        }
+        edit |= ui
+            .add(Slider::new(&mut i.video_blend, 0.0..=1.).text("Blend"))
+            .on_hover_text("Picture opacity in the video player")
+            .changed();
+        edit |= ui
+            .add(
+                Slider::new(&mut i.video_pitch, -48.0..=48.)
+                    .step_by(1.)
+                    .text("Pitch"),
+            )
+            .changed();
+    });
+    credit(ui, v);
+    if ui.small_button("Detach clip").clicked() {
+        i.video = None;
+        if i.kind == Kind::Video {
+            i.sample = None;
+        } else {
+            i.video_audio = None;
+        }
+        i.video_start = 0;
+        i.video_end = 0;
+        edit = true;
+    }
+    edit
+}
+
+impl App {
+    pub(super) fn video_panel(&mut self, ui: &mut Ui) {
+        self.deck.poll();
+        ui.ctx().request_repaint_after(Duration::from_millis(25));
+        ui.horizontal(|ui| {
+            ui.heading("Video player");
+            ComboBox::from_id_salt("video target")
+                .width(176.)
+                .selected_text(format!(
+                    "{:02X}  {}",
+                    self.instrument, self.song.instruments[self.instrument].name
+                ))
+                .show_ui(ui, |ui| {
+                    for (idx, i) in self.song.instruments.iter().enumerate() {
+                        ui.selectable_value(
+                            &mut self.instrument,
+                            idx,
+                            format!("{idx:02X}  {}", i.name),
+                        );
+                    }
+                });
+            if ui.button("▶ Test C-4").clicked() {
+                self.deck.candidate = None;
+                self.player.preview_note(self.instrument, 60);
+            }
+            if ui.button("■ Stop").clicked() {
+                self.player.stop();
+            }
+        });
+        let height = (ui.available_height() - 185.).max(125.);
+        self.deck
+            .screen(ui, &self.player, &self.song, self.instrument, height, true);
+        ScrollArea::vertical().id_salt("video settings").show(ui,|ui|{
+            if let Some(media)=&self.deck.candidate {
+                ui.add(Label::new(format!("{}  ·  {}",media.0.title,media.0.creator)).truncate());
+                let mut load=None;
+                let mut cancel=false;
+                ui.horizontal_wrapped(|ui|{
+                    if ui.button("▶ Preview").clicked(){
+                        self.deck.audition=true;
+                        self.player.preview(media.1.pcm.clone(),media.1.rate);
+                    }
+                    if accent(ui,&format!("Load video + audio into {:02X}",self.instrument)) {load=Some(true);}
+                    if self.song.instruments[self.instrument].kind!=Kind::Video && ui.button("Attach picture only").clicked(){load=Some(false);}
+                    cancel=ui.button("Cancel").clicked();
+                });
+                label(ui,"Attach picture only keeps this instrument’s sound.");
+                credit(ui,&media.0);
+                if cancel || load.is_some(){
+                    self.player.preview(std::sync::Arc::from([]),48000);
+                    let (video,sample)=*self.deck.candidate.take().unwrap();
+                    if let Some(sound)=load {
+                        self.remember();
+                        assign(&mut self.song.instruments[self.instrument],video,sample,sound);
+                        self.change();
+                        self.status=format!("Attached clip to instrument {:02X}",self.instrument);
+                    }
+                }
+            } else {
+                let frame=self.player.video_frame().filter(|(id,_)|*id==self.instrument).map(|(_,f)|f);
+                if controls(ui,&mut self.song.instruments[self.instrument],frame){ self.change(); }
+                label(ui,"C-4 plays at original speed in Free mode. Beat lengths follow the song tempo.");
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn attaching_video_preserves_sampler_when_switching_engines() {
+        let mut i = Instrument::preset(Kind::Sampler);
+        i.sample = Some(Sample {
+            title: "kick".into(),
+            ..Default::default()
+        });
+        let video = Video {
+            pixels: vec![0; FRAME].into(),
+            ..Default::default()
+        };
+        let audio = Sample {
+            title: "soundtrack".into(),
+            ..Default::default()
+        };
+        assign(&mut i, video, audio, false);
+        assert_eq!(i.sample.as_ref().unwrap().title, "kick");
+        let mut player = Instrument::preset(Kind::Video);
+        inherit_media(&mut player, i);
+        assert_eq!(player.sample.as_ref().unwrap().title, "soundtrack");
+        let mut sampler = Instrument::preset(Kind::Sampler);
+        inherit_media(&mut sampler, player);
+        assert_eq!(sampler.sample.as_ref().unwrap().title, "kick");
+        assert_eq!(sampler.video_end, 1);
+    }
+}

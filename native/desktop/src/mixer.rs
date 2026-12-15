@@ -435,6 +435,7 @@ impl App {
                 changed |= ui
                     .add(Slider::new(&mut e.amount, 0.0..=1.).text("Wet"))
                     .changed();
+                changed |= effect_controls(ui, e.kind, &mut e.params, self.song.bpm);
                 ui.separator();
             });
         }
@@ -452,13 +453,22 @@ impl App {
             track.effects.push(Effect {
                 kind: FxKind::Delay,
                 amount: 0.25,
+                params: TimeFx::default(),
             });
             changed = true;
         }
         ui.add_space(18.);
-        label(ui, "ROUTING");
-        ui.colored_label(AQUA, "A   Tempo delay");
-        ui.colored_label(PEACH, "B   Room reverb");
+        label(ui, "SHARED SENDS  /  ALL TRACKS");
+        for (kind, color, name) in [
+            (FxKind::Delay, AQUA, "A   Tempo delay"),
+            (FxKind::Reverb, PEACH, "B   Room reverb"),
+        ] {
+            ui.push_id(name, |ui| {
+                ui.colored_label(color, name);
+                changed |= effect_controls(ui, kind, &mut self.song.returns, self.song.bpm);
+                ui.add_space(6.);
+            });
+        }
         label(ui, "Both returns feed Master FX.");
         ui.separator();
         label(
@@ -468,6 +478,57 @@ impl App {
 
         changed
     }
+}
+
+fn percent(ui: &mut Ui, title: &str, value: &mut f32, min: f32, max: f32) {
+    let mut display = *value * 100.;
+    if ui
+        .add(
+            Slider::new(&mut display, min..=max)
+                .step_by(1.)
+                .suffix("%")
+                .text(title),
+        )
+        .changed()
+    {
+        *value = display / 100.;
+    }
+}
+
+fn effect_controls(ui: &mut Ui, kind: FxKind, params: &mut TimeFx, bpm: f64) -> bool {
+    let before = *params;
+    ui.spacing_mut().slider_width = 76.;
+    match kind {
+        FxKind::Delay => {
+            let time = TimeFx::DIVISIONS
+                .iter()
+                .find(|&&(n, _)| n == params.delay_ticks)
+                .map_or("Sync", |x| x.1);
+            ui.horizontal(|ui| {
+                ComboBox::from_id_salt("sync")
+                    .width(121.)
+                    .selected_text(time)
+                    .show_ui(ui, |ui| {
+                        for (n, title) in TimeFx::DIVISIONS {
+                            ui.selectable_value(&mut params.delay_ticks, n, title);
+                        }
+                    });
+                label(
+                    ui,
+                    format!("{:.0} ms", params.delay_seconds(bpm as f32) * 1000.),
+                );
+            });
+            percent(ui, "Feedback", &mut params.feedback, 0., 98.);
+            percent(ui, "Tone", &mut params.tone, 0., 100.);
+        }
+        FxKind::Reverb => {
+            percent(ui, "Size", &mut params.room_size, 25., 200.);
+            percent(ui, "Decay", &mut params.decay, 0., 99.);
+            percent(ui, "Damping", &mut params.damping, 0., 98.);
+        }
+        _ => {}
+    }
+    *params != before
 }
 
 fn reduction_meter(ui: &mut Ui, db: f32) {

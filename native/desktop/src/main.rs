@@ -2,10 +2,13 @@ use eframe::egui::{self, *};
 use engine::*;
 use std::{path::PathBuf, sync::mpsc, time::Duration};
 mod editor;
+mod envelope;
 mod mixer;
+mod order;
 mod panels;
 mod samples;
 mod session;
+mod video;
 mod visuals;
 use editor::Cursor;
 use samples::Browser;
@@ -56,6 +59,7 @@ enum View {
     Mixer,
     Samples,
     Visuals,
+    Video,
     Order,
     Help,
 }
@@ -80,10 +84,12 @@ struct App {
     step: usize,
     follow: bool,
     song_mode: bool,
+    queued_pattern: Option<usize>,
     status: String,
     devices: Vec<String>,
     browser: Browser,
     visuals: visuals::Stage,
+    deck: video::Deck,
     show_instruments: bool,
     job: Option<mpsc::Receiver<anyhow::Result<Completed>>>,
     path: Option<PathBuf>,
@@ -131,10 +137,12 @@ impl App {
             step: 1,
             follow: true,
             song_mode: false,
+            queued_pattern: None,
             status: "Demo  /  Glass Circuit".into(),
             devices: midi::devices(),
             browser: Browser::default(),
             visuals: Default::default(),
+            deck: Default::default(),
             show_instruments: false,
             job: None,
             path: None,
@@ -173,6 +181,7 @@ impl App {
         }
     }
     fn play(&mut self) {
+        self.queued_pattern = None;
         self.player.play((!self.song_mode).then_some(self.pattern));
     }
     fn job(
@@ -192,6 +201,13 @@ impl App {
     }
     fn poll(&mut self) {
         self.player.poll();
+        if self
+            .player
+            .position()
+            .is_none_or(|(p, _)| Some(p) == self.queued_pattern)
+        {
+            self.queued_pattern = None;
+        }
         if let Some(err) = midi::last_error() {
             self.status = err;
         }
@@ -240,6 +256,7 @@ impl App {
             || "New project".into(),
             |p| format!("Opened {}", p.display()),
         );
+        self.deck = Default::default();
         self.song = song;
         self.mixer_track = 0;
         self.revision += 1;
@@ -383,6 +400,7 @@ impl App {
                 ("F4  Samples", View::Samples),
                 ("F6  Order", View::Order),
                 ("F7  Visuals", View::Visuals),
+                ("F9  Video", View::Video),
                 ("F1  Keys", View::Help),
             ] {
                 let text = RichText::new(name).color(if self.view == view { LIME } else { MUTED });
@@ -407,7 +425,10 @@ impl App {
                 }
                 label(ui, "OUT");
                 if let Some((p, r)) = self.player.position() {
-                    ui.colored_label(AQUA, format!("PAT {p:02X}   ROW {r:02X}"));
+                    let next = self
+                        .queued_pattern
+                        .map_or_else(String::new, |q| format!(" → {q:02X}"));
+                    ui.colored_label(AQUA, format!("PAT {p:02X}{next}   ROW {r:02X}"));
                 } else {
                     label(ui, "STOPPED");
                 }
@@ -491,6 +512,7 @@ impl App {
         } else if !ctx.wants_keyboard_input() {
             self.keys(ctx);
         }
+        let previous_pattern = self.pattern;
         TopBottomPanel::top("transport")
             .exact_height(88.)
             .frame(panel())
@@ -516,6 +538,15 @@ impl App {
                     });
                 });
             });
+        if self.view == View::Video {
+            SidePanel::right("clip browser")
+                .default_width(292.)
+                .min_width(268.)
+                .frame(panel())
+                .show(ctx, |ui| {
+                    self.with_preview(ui, false, |app, ui| app.deck.browser(ui));
+                });
+        }
         if matches!(self.view, View::Pattern | View::Samples) {
             SidePanel::right("instrument")
                 .default_width(287.)
@@ -536,8 +567,13 @@ impl App {
                 View::Samples => self.samples(ui),
                 View::Order => self.with_preview(ui, true, |app, ui| app.order(ui)),
                 View::Visuals => self.visuals.draw(ui, &self.player),
+                View::Video => self.video_panel(ui),
                 View::Help => self.with_preview(ui, true, |_, ui| panels::help(ui)),
             });
+        if self.pattern != previous_pattern && !self.follow && self.player.position().is_some() {
+            self.player.queue_pattern(self.pattern);
+            self.queued_pattern = Some(self.pattern);
+        }
         // The tracker uses Tab to change tracks. egui also tries to focus a toolbar button.
         self.autosave();
         if track_tab {
@@ -580,6 +616,7 @@ mod tests {
             View::Samples,
             View::Order,
             View::Help,
+            View::Video,
         ] {
             app.view = view;
             draw(&ctx, &mut app, vec![Event::PointerMoved(pos)]);

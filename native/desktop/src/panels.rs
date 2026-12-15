@@ -3,36 +3,7 @@ fn slider(ui: &mut Ui, name: &str, x: &mut f32, max: f32) -> bool {
     ui.add(Slider::new(x, 0.0..=max).text(name).max_decimals(3))
         .changed()
 }
-fn envelope(
-    ui: &mut Ui,
-    color: Color32,
-    attack: &mut f32,
-    decay: &mut f32,
-    sustain: &mut f32,
-    release: &mut f32,
-) -> bool {
-    let mut edit = false;
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width() - 2., 55.), Sense::hover());
-    let width = rect.width() / (*attack + *decay + 0.5 + *release);
-    let h = rect.height() - 6.;
-    let p = rect.left_bottom() - vec2(0., 3.);
-    let points = vec![
-        p,
-        p + vec2(*attack * width, -h),
-        p + vec2((*attack + *decay) * width, -*sustain * h),
-        p + vec2(rect.width() - *release * width, -*sustain * h),
-        p + vec2(rect.width(), 0.),
-    ];
-    ui.painter().rect_filled(rect, 3., INK);
-    ui.painter()
-        .add(Shape::line(points, Stroke::new(1.7_f32, color)));
-    edit |= slider(ui, "Attack s", attack, 3.);
-    edit |= slider(ui, "Decay s", decay, 3.);
-    edit |= slider(ui, "Sustain", sustain, 1.);
-    edit |= slider(ui, "Release s", release, 5.);
-
-    edit
-}
+use crate::envelope::envelope;
 impl App {
     pub fn inspector(&mut self, ui: &mut Ui) {
         ui.spacing_mut().slider_width = 117.;
@@ -69,6 +40,12 @@ impl App {
                     ui.selectable_value(&mut self.instrument, j, format!("{j:02X}  {}", i.name));
                 }
             });
+        if self.song.instruments[self.instrument].video.is_some()
+            || self.player.video_frame().is_some()
+        {
+            self.deck
+                .monitor(ui, &self.player, &self.song, self.instrument);
+        }
         let i = &mut self.song.instruments[self.instrument];
         let old_kind = i.kind;
         ui.horizontal(|ui| {
@@ -81,6 +58,7 @@ impl App {
                         Kind::Analog,
                         Kind::Acid,
                         Kind::Sampler,
+                        Kind::Video,
                         Kind::Kick,
                         Kind::Snare,
                         Kind::Hat,
@@ -93,9 +71,10 @@ impl App {
         });
         let mut edit = old_kind != i.kind;
         if edit {
-            let previous = std::mem::replace(i, Instrument::preset(i.kind));
+            let mut previous = std::mem::replace(i, Instrument::preset(i.kind));
+            previous.kind = old_kind;
             i.channel = previous.channel;
-            i.sample = previous.sample;
+            video::inherit_media(i, previous.clone());
             i.device = previous.device;
             i.program = previous.program;
         }
@@ -110,6 +89,22 @@ impl App {
                 .changed();
         });
         ui.separator();
+        if i.kind == Kind::Video || i.video.is_some() {
+            if ui.button("Video player   F9").clicked() {
+                self.view = View::Video;
+            }
+            edit |= video::controls(
+                ui,
+                i,
+                self.player
+                    .video_frame()
+                    .filter(|(id, _)| *id == self.instrument)
+                    .map(|(_, f)| f),
+            );
+            ui.separator();
+        } else if ui.button("+ Attach video   F9").clicked() {
+            self.view = View::Video;
+        }
         if i.kind == Kind::Midi {
             label(ui, "MIDI OUTPUT");
             ComboBox::from_id_salt("port")
@@ -158,49 +153,57 @@ impl App {
                 "FX 80–FF selects CC 0–127. Set VV to the controller value.",
             );
         } else {
-            label(ui, "VOICE");
-            let percussion = matches!(i.kind, Kind::Kick | Kind::Snare | Kind::Clap | Kind::Hat);
-            let range = if percussion { 48. } else { 24. };
-            edit |= ui
-                .add(
-                    Slider::new(&mut i.pitch, -range..=range)
-                        .text("Pitch")
-                        .step_by(1.),
-                )
-                .changed();
-            match i.kind {
-                Kind::Analog => {
-                    edit |= slider(ui, "Detune ¢", &mut i.detune, 100.);
-                    edit |= slider(ui, "LFO", &mut i.lfo, 1.);
-                }
-                Kind::Acid => {}
-                Kind::Sampler => {
-                    if let Some(s) = &i.sample {
-                        ui.colored_label(AQUA, &s.title);
-                        label(
-                            ui,
-                            format!("{} Hz  /  {}  /  {}", s.rate, s.format, s.license),
-                        );
+            if i.kind != Kind::Video {
+                label(ui, "VOICE");
+                let percussion =
+                    matches!(i.kind, Kind::Kick | Kind::Snare | Kind::Clap | Kind::Hat);
+                let range = if percussion { 48. } else { 24. };
+                edit |= ui
+                    .add(
+                        Slider::new(&mut i.pitch, -range..=range)
+                            .text("Pitch")
+                            .step_by(1.),
+                    )
+                    .changed();
+                match i.kind {
+                    Kind::Analog => {
+                        edit |= slider(ui, "Detune ¢", &mut i.detune, 100.);
+                        edit |= slider(ui, "LFO", &mut i.lfo, 1.);
                     }
-                    if ui.button("Browse samples   F4").clicked() {
-                        self.view = View::Samples;
+                    Kind::Acid => {}
+                    Kind::Sampler => {
+                        if let Some(s) = &i.sample {
+                            ui.colored_label(AQUA, &s.title);
+                            label(
+                                ui,
+                                format!("{} Hz  /  {}  /  {}", s.rate, s.format, s.license),
+                            );
+                        }
+                        if ui.button("Browse samples   F4").clicked() {
+                            self.view = View::Samples;
+                        }
+                        edit |= slider(ui, "Start", &mut i.start, (i.end - 0.001).max(0.));
+                        edit |= ui
+                            .add(
+                                Slider::new(&mut i.end, (i.start + 0.001).min(1.)..=1.).text("End"),
+                            )
+                            .changed();
+                        ui.horizontal(|ui| {
+                            edit |= ui.checkbox(&mut i.looping, "Loop").changed();
+                            edit |= ui.checkbox(&mut i.reverse, "Reverse").changed();
+                        });
                     }
-                    edit |= slider(ui, "Start", &mut i.start, (i.end - 0.001).max(0.));
-                    edit |= ui
-                        .add(Slider::new(&mut i.end, (i.start + 0.001).min(1.)..=1.).text("End"))
-                        .changed();
-                    ui.horizontal(|ui| {
-                        edit |= ui.checkbox(&mut i.looping, "Loop").changed();
-                        edit |= ui.checkbox(&mut i.reverse, "Reverse").changed();
-                    });
-                }
-                _ => {
-                    label(ui, "C-2 is the root. Pitch adjusts ±4 octaves.");
+                    _ => {
+                        label(ui, "C-2 is the root. Pitch adjusts ±4 octaves.");
+                    }
                 }
             }
-            if matches!(i.kind, Kind::Analog | Kind::Acid | Kind::Sampler) {
+            if matches!(
+                i.kind,
+                Kind::Analog | Kind::Acid | Kind::Sampler | Kind::Video
+            ) {
                 ui.separator();
-                if i.kind == Kind::Sampler {
+                if matches!(i.kind, Kind::Sampler | Kind::Video) {
                     edit |= ui
                         .checkbox(&mut i.sample_filter, "Low-pass filter")
                         .changed();
@@ -227,7 +230,7 @@ impl App {
                     &mut e.sustain,
                     &mut e.release,
                 );
-                if filter_edit && i.kind == Kind::Sampler {
+                if filter_edit && matches!(i.kind, Kind::Sampler | Kind::Video) {
                     i.sample_filter = true;
                 }
                 edit |= filter_edit;
@@ -261,109 +264,6 @@ impl App {
             self.change();
         }
     }
-
-    pub fn order(&mut self, ui: &mut Ui) {
-        let mut change = false;
-        ui.horizontal_wrapped(|ui| {
-            label(ui, "PATTERNS");
-            if self.song.patterns.len() < 256 {
-                for (name, duplicate) in [("+ Empty", false), ("+ Duplicate", true)] {
-                    if ui.button(name).clicked() {
-                        self.remember();
-                        let p = self.song.patterns[self.pattern].clone();
-                        self.song.patterns.push(if duplicate {
-                            p
-                        } else {
-                            Pattern::new(p.length(), self.song.tracks.len())
-                        });
-                        self.pattern = self.song.patterns.len() - 1;
-                        self.cursor = Cursor::default();
-                        self.follow = false;
-                        change = true;
-                    }
-                }
-            }
-            if ui.button("Edit selected").clicked() {
-                self.view = View::Pattern;
-            }
-            if self.song.order.len() < 4096 && accent(ui, "Append to order") {
-                self.remember();
-                self.song.order.push(self.pattern);
-                change = true;
-            }
-        });
-        ScrollArea::horizontal()
-            .id_salt("all-patterns")
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    for (n, p) in self.song.patterns.iter().enumerate() {
-                        if ui
-                            .selectable_label(
-                                n == self.pattern,
-                                format!("{n:02X} · {} rows", p.length()),
-                            )
-                            .clicked()
-                        {
-                            self.pattern = n;
-                            self.cursor = Cursor::default();
-                            self.follow = false;
-                        }
-                    }
-                })
-            });
-        ui.separator();
-        label(
-            ui,
-            "SONG ORDER    /    Select a pattern for each position or repeat it",
-        );
-        ScrollArea::vertical().show(ui, |ui| {
-            let mut action = None;
-            for (n, &p) in self.song.order.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.colored_label(AQUA, format!("{n:03X}"));
-                    ComboBox::from_id_salt(("order", n))
-                        .selected_text(format!("Pattern {p:02X}"))
-                        .show_ui(ui, |ui| {
-                            for j in 0..self.song.patterns.len() {
-                                if ui
-                                    .selectable_label(p == j, format!("Pattern {j:02X}"))
-                                    .clicked()
-                                {
-                                    action = Some((n, j, "set"));
-                                }
-                            }
-                        });
-                    for (name, enabled) in [
-                        ("↑", n > 0),
-                        ("↓", n + 1 < self.song.order.len()),
-                        ("Repeat", self.song.order.len() < 4096),
-                        ("Remove", self.song.order.len() > 1),
-                    ] {
-                        if ui.add_enabled(enabled, Button::new(name)).clicked() {
-                            action = Some((n, p, name));
-                        }
-                    }
-                });
-            }
-            if let Some((n, p, op)) = action {
-                self.remember();
-                let order = &mut self.song.order;
-                match op {
-                    "↑" => order.swap(n, n - 1),
-                    "↓" => order.swap(n, n + 1),
-                    "Repeat" => order.insert(n, p),
-                    "Remove" => {
-                        order.remove(n);
-                    }
-                    _ => order[n] = p,
-                }
-                change = true;
-            }
-        });
-        if change {
-            self.change();
-        }
-    }
 }
 
 pub fn help(ui: &mut Ui) {
@@ -372,7 +272,10 @@ pub fn help(ui: &mut Ui) {
         ui.add_space(12.);
         Grid::new("reference").spacing([32.,12.]).striped(true).show(ui,|ui|{
  for (key,info) in [
- ("Space / F5 / F8","Toggle playback / restart / stop and silence"),
+ ("Cmd/Ctrl + 1–9","Same actions as F1–F9 without needing Fn."),
+ ("Space / F5 / F8","Toggle playback / restart / stop with effect tails"),
+ ("Pattern change","Selecting a pattern during playback queues it for the next boundary."),
+ ("F3   Mixer","Select a track and scroll to Shared Sends to edit delay and room settings."),
  ("Z S X D C V G B H N J M","Chromatic notes from C in the selected octave"),
  ("Q 2 W 3 E R 5 T 6 Y 7 U","One octave higher. Use I through ] for the next octave."),
  ("Hold a note","Keep entering it by STEP. Undo restores the whole run."),
@@ -384,7 +287,9 @@ pub fn help(ui: &mut Ui) {
  ("Cmd/Ctrl + C X V Z","Copy, cut, paste and undo tracker edits"),
  ("Track + / −","Add a note column for a chord or remove an empty one. Up to four notes per track."),
  ("Show IN","Reveal instrument numbers. Tracks using multiple instruments show them automatically."),
- ("F7   Visuals","Live graphics and silent Commons video loops. Search, select a clip, trim and sync to beats."),
+ ("F7   Visuals","Choose Horizon, Orbit or Scope. Click the corner preview to expand."),
+ ("F9   Video","Browse Commons or local clips. Load audio + picture or attach picture to an instrument."),
+ ("Envelopes","Drag A, D and R horizontally. Drag S vertically."),
  ("IN   VL   FX   VV","Enter two hex digits for instrument, velocity, effect and value"),
  ("Qxy","Retrigger every y ticks. Q72 halves volume every 2 ticks. Q00 recalls the last setting."),
  ("LB0 / LB1–LBF","Mark a local loop start / repeat that track section 1–15 extra times."),
@@ -394,7 +299,8 @@ pub fn help(ui: &mut Ui) {
  ("07 / 08","Set delay / reverb send (00–FF)"),
  ("80–FF","MIDI controller number + 80 hex. Value 00–7F."),
  ("F4   Samples","Preview, then load into the selected instrument. Root note C-4."),
- ("F6   Order","Create patterns and arrange repeats. Select Song for playback."),
+ ("F6   Order","← → pattern, ↑ ↓ step, Enter insert, Shift+Enter append, R replace, D repeat."),
+ ("F6   Arrange","Drag a step or Shift+↑ ↓ to reorder. E edits a step. Delete removes it."),
  ("WAV","Render the complete order with a two-second tail. External MIDI is excluded."),
  ]{ui.colored_label(AQUA,key);ui.label(info);ui.end_row();}
  });

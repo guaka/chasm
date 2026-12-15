@@ -246,7 +246,36 @@ impl App {
                     if !repeat {
                         self.cursor.held = None;
                     }
-                    if m.command {
+                    let key = if m.command && !m.shift && !m.alt {
+                        match key {
+                            Key::Num1 => Key::F1,
+                            Key::Num2 => Key::F2,
+                            Key::Num3 => Key::F3,
+                            Key::Num4 => Key::F4,
+                            Key::Num5 => Key::F5,
+                            Key::Num6 => Key::F6,
+                            Key::Num7 => Key::F7,
+                            Key::Num8 => Key::F8,
+                            Key::Num9 => Key::F9,
+                            other => other,
+                        }
+                    } else {
+                        key
+                    };
+                    if m.command
+                        && !matches!(
+                            key,
+                            Key::F1
+                                | Key::F2
+                                | Key::F3
+                                | Key::F4
+                                | Key::F5
+                                | Key::F6
+                                | Key::F7
+                                | Key::F8
+                                | Key::F9
+                        )
+                    {
                         match key {
                             Key::Z => self.undo(),
                             Key::S => self.file("Save"),
@@ -263,6 +292,7 @@ impl App {
                         Key::F4 => self.view = View::Samples,
                         Key::F6 => self.view = View::Order,
                         Key::F7 => self.view = View::Visuals,
+                        Key::F9 => self.view = View::Video,
                         Key::F5 => self.play(),
                         Key::F8 => self.player.stop(),
                         Key::Space if !repeat => {
@@ -551,6 +581,7 @@ impl App {
         let pos = self.player.position();
         if let Some((p, _)) = pos
             && self.follow
+            && self.queued_pattern.is_none()
             && p != self.pattern
             && p < self.song.patterns.len()
         {
@@ -569,6 +600,7 @@ impl App {
                 self.cursor = Cursor::default();
                 self.follow = false;
             }
+            self.new_pattern_button(ui);
             let ch = self.cursor.ch;
             let mut n = self.song.patterns[self.pattern].length();
             let mut len = self.song.patterns[self.pattern].track_lengths[ch];

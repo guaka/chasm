@@ -25,6 +25,7 @@ use voice::Voice;
 enum Command {
     Snapshot(Box<Song>),
     Play(Option<usize>),
+    QueuePattern(usize),
     Stop,
     Preview(Arc<[f32]>, u32),
     Note(usize, u8),
@@ -36,6 +37,9 @@ struct Metrics {
     scope_end: AtomicUsize,
     beats: AtomicU32,
     position: AtomicUsize,
+    order: AtomicUsize,
+    video: AtomicUsize,
+    preview: AtomicUsize,
     rows: [AtomicUsize; engine::MAX_TRACKS],
     peak: AtomicU32,
     reduction: [AtomicU32; 4],
@@ -52,6 +56,8 @@ struct Runtime {
     midi: midi::Sink,
     rate: u32,
     transport: Option<Transport>,
+    tail_frames: u32,
+    quiet_frames: u32,
     preview: Arc<[f32]>,
     cursor: f64,
     increment: f64,
@@ -78,6 +84,8 @@ impl Runtime {
                 midi,
                 rate,
                 transport: None,
+                tail_frames: 0,
+                quiet_frames: 0,
                 preview: Arc::default(),
                 cursor: 0.,
                 increment: 1.,
@@ -116,21 +124,32 @@ impl Runtime {
                         self.midi.stop();
                     }
                     self.mixer.reset();
+                    self.tail_frames = 0;
                     self.beats = 0.;
                     self.transport = Some(Transport::new(*pattern));
                 }
+                Command::QueuePattern(pattern) => {
+                    if let Some(transport) = &mut self.transport {
+                        transport.queue_pattern(*pattern);
+                    }
+                }
                 Command::Stop => {
-                    self.transport = None;
+                    if self.transport.take().is_some() {
+                        self.mixer.release();
+                        self.tail_frames = self.rate * 30;
+                        self.quiet_frames = 0;
+                    }
                     self.metrics.position.store(0, Relaxed);
+                    self.metrics.order.store(0, Relaxed);
                     self.midi.stop();
-                    self.audition.instrument = None;
+                    self.audition.silence();
                     self.cursor = self.preview.len() as f64;
                 }
                 Command::Preview(pcm, sr) => {
                     std::mem::swap(&mut self.preview, pcm);
                     self.increment = *sr as f64 / self.rate as f64;
                     self.cursor = 0.;
-                    self.audition.instrument = None;
+                    self.audition.silence();
                 }
                 Command::Note(instrument, note) => {
                     if let Some(inst) = self.song.instruments.get(*instrument) {
@@ -143,7 +162,12 @@ impl Runtime {
                             },
                             inst,
                         );
-                        self.gate = self.rate / 3;
+                        self.cursor = self.preview.len() as f64;
+                        self.gate = if inst.kind == engine::Kind::Video {
+                            0
+                        } else {
+                            self.rate / 3
+                        };
                     }
                 }
             }
@@ -159,7 +183,7 @@ impl Runtime {
         if self.gate > 0 {
             self.gate -= 1;
             if self.gate == 0 {
-                self.audition.off();
+                self.audition.release_audio();
                 self.midi.end_audition(frame);
             }
         }
@@ -171,6 +195,10 @@ impl Runtime {
             self.midi.tick(frame, &self.song, tick);
             self.mixer.tick(&self.song, tick);
             if tick.tick == 0 {
+                let order = self.transport.as_ref().and_then(Transport::order_position);
+                self.metrics
+                    .order
+                    .store(order.map_or(0, |n| n + 1), Relaxed);
                 for (dest, row) in self.metrics.rows.iter().zip(tick.track_rows) {
                     dest.store(row as usize, Relaxed);
                 }
@@ -188,6 +216,14 @@ impl Runtime {
         lead: Duration,
     ) {
         self.begin(lead);
+        self.render_block(buffer, channels);
+    }
+
+    fn render_block<T: SizedSample + FromSample<f32>>(
+        &mut self,
+        buffer: &mut [T],
+        channels: usize,
+    ) {
         let mut peak = 0f32;
         for (frame, out) in buffer.chunks_exact_mut(channels).enumerate() {
             self.advance(frame);
@@ -196,9 +232,29 @@ impl Runtime {
                 monitor += *value * 0.68;
                 self.cursor += self.increment;
             }
-            monitor += 0.6 * self.audition.render(&self.song.instruments);
+            monitor += 0.6
+                * self
+                    .audition
+                    .render_at(&self.song.instruments, self.song.bpm);
             let mix = if self.transport.is_some() {
                 self.mixer.render(&self.song)
+            } else if self.tail_frames != 0 {
+                // Keep the entire routing graph alive so that e.g. a delayed
+                // insert can still feed the room. No transport ticks are sent.
+                let mix = self.mixer.render(&self.song);
+                self.tail_frames -= 1;
+                self.quiet_frames = if mix[0].abs().max(mix[1].abs()) < 1e-6 {
+                    self.quiet_frames + 1
+                } else {
+                    0
+                };
+                // Leave enough silence for consecutive fully wet delay taps.
+                // Very high feedback is bounded by a final 50 ms fade.
+                if self.quiet_frames >= self.mixer.silence_limit {
+                    self.tail_frames = 0;
+                }
+                let fade = (self.tail_frames as f32 * 20. / self.rate as f32).min(1.);
+                mix.map(|x| x * fade)
             } else {
                 [0.; 2]
             };
@@ -217,9 +273,25 @@ impl Runtime {
                 out[2..].fill(T::from_sample(0.));
             }
         }
+        // A single atomic publishes the frame and its instrument together.
+        // Valid projects have at most 256 instruments. Zero means no picture.
+        let video = self.mixer.video_frame(&self.audition);
+        self.metrics.video.store(
+            video.map_or(0, |(id, frame)| 1 + (frame << 8) + id),
+            Relaxed,
+        );
+        let cursor = self.cursor as usize;
+        self.metrics.preview.store(
+            if cursor < self.preview.len() {
+                cursor + 1
+            } else {
+                0
+            },
+            Relaxed,
+        );
         for (meter, db) in self.metrics.reduction.iter().zip(self.mixer.reduction) {
             meter.store(
-                if self.transport.is_some() {
+                if self.transport.is_some() || self.tail_frames != 0 {
                     db.to_bits()
                 } else {
                     0
@@ -256,11 +328,24 @@ impl Runtime {
             }
             next += step;
             self.begin(next.saturating_duration_since(now));
-            self.metrics
-                .beats
-                .store((self.beats as f32).to_bits(), Relaxed);
-            for frame in 0..96 {
-                self.advance(frame);
+            self.tail_frames = 0;
+            // Without a device, keep video instruments and raw previews moving
+            // on the same 48 kHz timeline. Pure MIDI skips the audio graph.
+            if (self.cursor as usize) < self.preview.len()
+                || self.audition.active()
+                || (self.transport.is_some()
+                    && self.song.instruments.iter().any(|i| i.video.is_some()))
+            {
+                self.render_block(&mut [0f32; 96], 1);
+            } else {
+                self.metrics.video.store(0, Relaxed);
+                self.metrics.preview.store(0, Relaxed);
+                self.metrics
+                    .beats
+                    .store((self.beats as f32).to_bits(), Relaxed);
+                for frame in 0..96 {
+                    self.advance(frame);
+                }
             }
         }
         self.midi.stop();
@@ -370,6 +455,10 @@ impl Player {
     pub fn play(&mut self, pattern: Option<usize>) {
         self.send(Command::Play(pattern))
     }
+    /// Change the playing pattern at the next boundary without resetting sound.
+    pub fn queue_pattern(&mut self, pattern: usize) {
+        self.send(Command::QueuePattern(pattern))
+    }
     pub fn stop(&mut self) {
         self.send(Command::Stop)
     }
@@ -381,6 +470,22 @@ impl Player {
     }
     pub fn preview_note(&mut self, instrument: usize, note: u8) {
         self.send(Command::Note(instrument, note))
+    }
+    /// Instrument ID and absolute video frame of the newest sounding clip.
+    pub fn video_frame(&self) -> Option<(usize, usize)> {
+        self.metrics
+            .video
+            .load(Relaxed)
+            .checked_sub(1)
+            .map(|p| (p & 255, p >> 8))
+    }
+    /// Source PCM cursor for a browser preview, absent once playback finishes.
+    pub fn preview_position(&self) -> Option<usize> {
+        self.metrics.preview.load(Relaxed).checked_sub(1)
+    }
+    /// Exact entry of the playing order, including repeated patterns.
+    pub fn order_position(&self) -> Option<usize> {
+        self.metrics.order.load(Relaxed).checked_sub(1)
     }
     pub fn position(&self) -> Option<(usize, usize)> {
         self.metrics
@@ -512,6 +617,60 @@ mod tests {
     }
 
     #[test]
+    fn stop_keeps_insert_and_send_tails_until_quiet_without_advancing_rows() {
+        use engine::{Effect, FxKind, TimeFx};
+        let mut song = Song::blank();
+        song.bpm = 120.;
+        song.master = 1.;
+        song.instruments[0] = Instrument {
+            sample: Some(Sample {
+                rate: 48000,
+                pcm: Arc::from([0.5]),
+                ..Sample::default()
+            }),
+            ..Instrument::preset(Kind::Sampler)
+        };
+        song.patterns[0].rows[0][0] = Cell {
+            note: Some(60),
+            volume: 127,
+            ..Cell::default()
+        };
+        song.tracks[0].volume = 1.;
+        song.tracks[0].sends = [1., 1.];
+        song.tracks[0].effects.push(Effect {
+            kind: FxKind::Delay,
+            amount: 1.,
+            params: TimeFx {
+                delay_ticks: 3,
+                feedback: 0.,
+                ..TimeFx::default()
+            },
+        });
+        song.returns.delay_ticks = 6;
+        song.returns.feedback = 0.5;
+        song.returns.decay = 0.;
+        let (mut rt, mut player) = Runtime::new(song, 48000);
+        player.play(None);
+        let mut output = vec![0f32; 240000];
+        rt.fill(&mut output[..512], 1, Duration::ZERO);
+        player.stop();
+        rt.fill(&mut output[512..16000], 1, Duration::ZERO);
+        assert_eq!(player.position(), None);
+        assert_eq!(player.order_position(), None);
+        assert_eq!(output[3000], 0.5);
+        assert!(output[3000 + 1492] > 0.);
+        // The mono output averages the left and right send gains (1.0, 0.8).
+        assert_eq!(output[9000], 0.45);
+        assert_eq!(output[15000], 0.225);
+        assert_eq!(player.meter(), 0.5);
+        assert_eq!(player.track_meter(0), 0.5);
+        rt.fill(&mut output[16000..], 1, Duration::ZERO);
+        assert_eq!(rt.tail_frames, 0);
+        assert_eq!(output.last(), Some(&0.));
+        assert!(player.position().is_none());
+    }
+
+    #[test]
     fn retriggers_match_export_and_stop_at_sample_end() {
         let mut song = Song::blank();
         song.bpm = 120.;
@@ -559,6 +718,220 @@ mod tests {
         player.play(None);
         rt.fill(&mut out, 1, Duration::ZERO);
         assert!(out[0] > 0. && out[1..].iter().all(|&x| x == 0.));
+    }
+
+    #[test]
+    fn wav_preserves_held_upper_notes_across_c4_c3_c2() {
+        let mut song = Song::blank();
+        song.bpm = 120.;
+        song.master = 1.;
+        song.tracks[0].volume = 1.;
+        song.patterns[0].resize(3, 0, 0);
+        song.patterns[0].note_columns[0] = 3;
+        song.instruments[0] = Instrument {
+            sample: Some(Sample {
+                pcm: (1..=17).map(|n| n as f32 / 64.).collect(),
+                rate: 48000,
+                ..Default::default()
+            }),
+            looping: true,
+            ..Instrument::preset(Kind::Sampler)
+        };
+        for (row, note) in song.patterns[0].rows.iter_mut().zip([60, 48, 36]) {
+            row[0].note = Some(note);
+            row[0].volume = 127;
+        }
+        song.patterns[0].rows[0][0].extra_notes = [Some(72), Some(84), None];
+        let path = std::env::temp_dir().join(format!("chasm-stacked-{}.wav", std::process::id()));
+        export(&song, &path).unwrap();
+        let mut reader = hound::WavReader::open(&path).unwrap();
+        let actual: Vec<_> = reader
+            .samples::<i16>()
+            .step_by(2)
+            .take(18000)
+            .map(Result::unwrap)
+            .collect();
+        drop(reader);
+        std::fs::remove_file(path).unwrap();
+        // The ramp length is coprime to a row. A restarted or cut upper note
+        // changes the exact sample sum at each bass transition.
+        for (frame, x) in actual.into_iter().enumerate() {
+            let row = frame / 6000;
+            let bass = (frame % 6000) as f32 / [1., 2., 4.][row];
+            let i = bass as usize % 17;
+            let value = (1 + i) as f32 + bass.fract() * if i == 16 { -16. } else { 1. };
+            let upper = (2 + frame * 2 % 17 + frame * 4 % 17) as f32;
+            assert_eq!(
+                x,
+                ((value + upper) * 32767. / 64.).round() as i16,
+                "frame {frame}"
+            );
+        }
+    }
+
+    fn clip(kind: Kind) -> Instrument {
+        Instrument {
+            video: Some(engine::Video {
+                pixels: vec![0; 8 * 512 * 288 * 3].into(),
+                ..Default::default()
+            }),
+            sample: Some(Sample {
+                rate: 48000,
+                pcm: (0..8 * 2400).map(|i| (i / 2400 + 1) as f32 / 16.).collect(),
+                ..Default::default()
+            }),
+            ..Instrument::preset(kind)
+        }
+    }
+
+    #[test]
+    fn video_preview_uses_trim_reverse_pitch_and_loop_until_stop() {
+        let mut song = Song::blank();
+        let inst = &mut song.instruments[0];
+        *inst = clip(Kind::Video);
+        inst.video_start = 2;
+        inst.video_end = 6;
+        inst.video_reverse = true;
+        inst.video_pitch = 12.;
+        inst.video_loop = true;
+        let (mut rt, mut player) = Runtime::new(song, 48000);
+        player.preview_note(0, 60);
+        let mut out = [0f32; 1200];
+        for i in 0..18 {
+            rt.fill(&mut out, 1, Duration::ZERO);
+            let frame = 5 - i % 4;
+            assert_eq!(player.video_frame(), Some((0, frame)));
+            let expected = (frame + 1) as f32 / 16. * 100. / 127. * 0.6;
+            assert!(out.iter().all(|x| (x - expected).abs() < 1e-6));
+        }
+        player.stop();
+        rt.fill(&mut out, 1, Duration::ZERO);
+        assert!(player.video_frame().is_none());
+        player.preview(vec![0.; 1200].into(), 24000);
+        rt.fill(&mut out, 1, Duration::ZERO);
+        assert_eq!(player.preview_position(), Some(600));
+        rt.fill(&mut out, 1, Duration::ZERO);
+        assert_eq!(player.preview_position(), None);
+    }
+
+    #[test]
+    fn beat_locked_attached_video_outlives_drum_and_overlapping_midi() {
+        let mut song = Song::blank();
+        song.bpm = 120.;
+        song.instruments[0] = clip(Kind::Kick);
+        song.instruments[0].video_beats = 4;
+        song.instruments[1] = clip(Kind::Midi);
+        song.patterns[0].rows[0][0].note = Some(60);
+        song.patterns[0].rows[1][1].note = Some(72);
+        let (mut rt, mut player) = Runtime::new(song, 48000);
+        player.play(None);
+        let mut out = vec![0f32; 96000];
+        rt.fill(&mut out[..6000], 1, Duration::ZERO);
+        assert_eq!(player.video_frame(), Some((0, 0)));
+        rt.fill(&mut out[6000..15600], 1, Duration::ZERO);
+        assert_eq!(player.video_frame(), Some((1, 7)));
+        rt.fill(&mut out[15600..96000], 1, Duration::ZERO);
+        assert_eq!(player.video_frame(), Some((0, 7)));
+        assert!(out[50000..].iter().all(|&x| x == 0.));
+        rt.fill(&mut out[..1], 1, Duration::ZERO);
+        assert_eq!(player.video_frame(), None);
+    }
+
+    #[test]
+    fn video_speed_maps_trimmed_soundtrack_to_beats_before_transposition() {
+        let mut song = Song::blank();
+        song.bpm = 120.;
+        song.master = 1.;
+        song.tracks[0].volume = 1.;
+        song.patterns[0].resize(4, 0, 0);
+        song.instruments[0] = Instrument {
+            video_start: 2,
+            video_end: 6,
+            video_beats: 2,
+            ..clip(Kind::Video)
+        };
+        // At C-5 two synchronized beats take one beat: 4 x 6000 frames.
+        song.patterns[0].rows[0][0] = Cell {
+            note: Some(72),
+            volume: 127,
+            ..Cell::default()
+        };
+        let path =
+            std::env::temp_dir().join(format!("chasm-beat-video-{}.wav", std::process::id()));
+        export(&song, &path).unwrap();
+        let mut reader = hound::WavReader::open(&path).unwrap();
+        let pcm: Vec<_> = reader
+            .samples::<i16>()
+            .step_by(2)
+            .take(24000)
+            .map(Result::unwrap)
+            .collect();
+        drop(reader);
+        std::fs::remove_file(path).unwrap();
+        for (frame, x) in pcm.iter().step_by(6000).enumerate() {
+            assert_eq!(*x, (((frame + 3) as f32 / 16.) * 32767.).round() as i16);
+        }
+    }
+
+    #[test]
+    fn video_retrigger_and_repeated_order_sync() {
+        let mut song = Song::blank();
+        song.bpm = 120.;
+        song.order = vec![0, 0];
+        song.patterns[0].resize(1, 0, 0);
+        song.instruments[0] = clip(Kind::Video);
+        song.patterns[0].rows[0][0] = Cell {
+            note: Some(60),
+            fx: engine::RETRIG,
+            value: 3,
+            ..Default::default()
+        };
+        let (mut rt, mut player) = Runtime::new(song, 48000);
+        player.play(None);
+        let mut out = [0f32; 3000];
+        rt.fill(&mut out, 1, Duration::ZERO);
+        assert_eq!(player.video_frame(), Some((0, 1)));
+        assert_eq!(player.order_position(), Some(0));
+        rt.fill(&mut out[..1], 1, Duration::ZERO);
+        assert_eq!(player.video_frame(), Some((0, 0)));
+        rt.fill(&mut out, 1, Duration::ZERO);
+        assert_eq!(player.order_position(), Some(1));
+        player.play(Some(0));
+        rt.fill(&mut out, 1, Duration::ZERO);
+        assert_eq!(player.order_position(), None);
+        player.stop();
+        rt.fill(&mut out, 1, Duration::ZERO);
+        assert_eq!(player.order_position(), None);
+        assert_eq!(player.video_frame(), None);
+    }
+
+    #[test]
+    fn queued_pattern_preserves_held_voice_across_boundary() {
+        let mut song = Song::blank();
+        song.bpm = 120.;
+        song.patterns[0].resize(1, 0, 0);
+        song.patterns.push(song.patterns[0].clone());
+        song.instruments[0] = Instrument {
+            sample: Some(Sample {
+                rate: 48000,
+                pcm: vec![0.5; 17].into(),
+                ..Sample::default()
+            }),
+            looping: true,
+            ..Instrument::preset(Kind::Sampler)
+        };
+        song.patterns[0].rows[0][0].note = Some(60);
+        let (mut rt, mut player) = Runtime::new(song, 48000);
+        player.play(Some(0));
+        let mut buffer = vec![0f32; 6001];
+        rt.fill(&mut buffer[..500], 1, Duration::ZERO);
+        player.queue_pattern(1);
+        rt.fill(&mut buffer[500..6000], 1, Duration::ZERO);
+        assert_eq!(player.position(), Some((0, 0)));
+        rt.fill(&mut buffer[6000..], 1, Duration::ZERO);
+        assert_eq!(player.position(), Some((1, 0)));
+        assert!(buffer[0] > 0.);
+        assert!(buffer.iter().all(|&x| x == buffer[0]));
     }
 
     #[test]

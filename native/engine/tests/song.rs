@@ -258,3 +258,27 @@ fn chord_columns_roundtrip_and_retrigger_without_a_root() {
     let restored = Song::from_json(&legacy.to_string()).unwrap();
     assert_eq!(restored.patterns[0].note_columns, [1; MAX_TRACKS]);
 }
+
+#[test]
+fn queued_song_patterns_resolve_repeats_and_unlisted_one_shots() {
+    let mut song = Song::blank();
+    song.bpm = 125.;
+    song.ticks = 1;
+    song.patterns = vec![Pattern::new(2, MAX_TRACKS); 4];
+    song.order = vec![0, 1, 2, 1];
+    let mut clock = Transport::new(None);
+    let next = |clock: &mut Transport| clock.advance(&song, 50).unwrap().pattern;
+    assert_eq!(next(&mut clock), 0);
+    clock.queue_pattern(1);
+    clock.queue_pattern(2);
+    assert_eq!(next(&mut clock), 0);
+    assert_eq!(next(&mut clock), 2);
+    assert_eq!(clock.order_position(), Some(2));
+    clock.queue_pattern(3);
+    assert_eq!(next(&mut clock), 2);
+    assert_eq!(next(&mut clock), 3);
+    assert_eq!(clock.order_position(), None);
+    assert_eq!(next(&mut clock), 3);
+    assert_eq!(next(&mut clock), 1);
+    assert_eq!(clock.order_position(), Some(3));
+}

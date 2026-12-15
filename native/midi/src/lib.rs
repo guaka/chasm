@@ -423,10 +423,10 @@ impl Sink {
             let keys = [cell.note, a, b, c];
             let old = self.routes[ch];
             if tick.tick == 0 {
-                if cell.note.is_some() {
+                if cell.note == Some(engine::OFF) {
                     self.release(ch, time);
                 } else {
-                    for (slot, key) in keys.iter().enumerate().skip(1) {
+                    for (slot, key) in keys.iter().enumerate() {
                         if key.is_some() {
                             self.release_voice(ch, slot, time);
                         }
@@ -678,7 +678,7 @@ mod tests {
     }
 
     #[test]
-    fn chord_retrigger_shares_deadline_then_releases_before_replacement() {
+    fn chord_retrigger_shares_deadline_then_replaces_only_written_columns() {
         let mut s = song();
         s.bpm = 125.;
         s.ticks = 3;
@@ -718,11 +718,27 @@ mod tests {
                 on(71, 50)
             ]
         );
-        assert_eq!(
-            events[3],
-            [off(60), off(64), off(67), off(71), on(62, 100), on(69, 100)]
-        );
-        assert_eq!(events[6], [off(62), off(69)]);
+        assert_eq!(events[3], [off(60), off(71), on(62, 100), on(69, 100)]);
+        assert_eq!(events[6], [off(62), off(64), off(67), off(69)]);
+    }
+
+    #[test]
+    fn bass_changes_leave_upper_chord_sounding_until_off() {
+        let mut s = song();
+        s.bpm = 125.;
+        s.ticks = 1;
+        s.midi_clock = false;
+        let rows = &mut s.patterns[0].rows;
+        rows[0][0].extra_notes = [Some(67), Some(79), Some(75)];
+        rows[1][0].note = Some(48);
+        rows[2][0].note = Some(36);
+        rows[3][0].note = Some(engine::OFF);
+        let events = sequence(&s, 4);
+        let off = |key| vec![0x82, key, 0];
+        let on = |key| vec![0x92, key, 100];
+        assert_eq!(events[1], [off(60), on(48)]);
+        assert_eq!(events[2], [off(48), on(36)]);
+        assert_eq!(events[3], [off(36), off(67), off(79), off(75)]);
     }
 
     #[test]

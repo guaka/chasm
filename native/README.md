@@ -17,7 +17,7 @@ For a standalone Apple Silicon app, build on an Apple Silicon Mac.
 open "target/release/Chasm Native.app"
 ```
 
-The script generates the icon from the repository favicon and uses a local ad-hoc signature. Distribution signing and notarization are separate steps. Other platforms have a midir backend and have not been tested.
+The script generates the icon from `desktop/Chasm.png` and uses a local ad-hoc signature. Distribution signing and notarization are separate steps. Other platforms have a midir backend and have not been tested.
 
 ## Make a track
 
@@ -45,8 +45,9 @@ The script generates the icon from the repository favicon and uses a local ad-ho
 | Delete or Backspace | Clear selection |
 | Home, End, Page Up, Page Down | Navigate rows |
 | F1 | Show keyboard and effect reference |
+| Cmd/Ctrl + 1 through 9 | Invoke F1 through F9 without Fn |
 
-Track, instrument, row and pattern IDs are hexadecimal and start at 00. Type two hex digits in IN, VL, FX and VV for instrument, velocity (00–7F), command and parameter. Set STEP to zero to stay on the same row. Click **+** on a track header to add up to three more note columns. Set STEP to 0 and use the arrow keys to enter a chord across one row. All four notes share the row’s instrument, volume and effect. A new primary note replaces the previous chord. A semicolon in the first note column releases the entire chord, while a semicolon in an extra column releases only that voice. Use **−** to remove an empty final column. **Show IN** reveals instrument numbers everywhere. Tracks using more than one instrument in a pattern show IN automatically.
+Track, instrument, row and pattern IDs are hexadecimal and start at 00. Type two hex digits in IN, VL, FX and VV for instrument, velocity (00–7F), command and parameter. Set STEP to zero to stay on the same row. Click **+** on a track header to add up to three more note columns. Set STEP to 0 and use the arrow keys to enter a chord across one row. All four notes share the row’s instrument, volume and effect. New notes replace only their own columns. Blank columns let earlier notes ring, so you can change the bass under a held chord. A semicolon in the first note column releases the entire chord, while a semicolon in an extra column releases only that voice. Use **−** to remove an empty final column. **Show IN** reveals instrument numbers everywhere. Tracks using more than one instrument in a pattern show IN automatically.
 
 | FX | VV |
 | --- | --- |
@@ -72,19 +73,33 @@ For a finite loop, type **LB0** at its first row and **LB3** at its last row. On
 
 Open **F3 → Master FX**. Both sends return before the master fader. Enable the stereo-linked three-band compressor and drag the two crossover frequencies to choose the bands. Adjust each threshold while watching its gain reduction. All bands share ratio, attack and release. The maximizer adds drive and limits stereo sample peaks to the ceiling. It does not measure intersample peaks. Reset restores compressor bypass, zero drive and a −0.3 dB ceiling. Project files and autosave include these settings. WAV export uses the same processing as playback.
 
-### Visuals and Commons video loops
+### Arrangement and live pattern changes
 
-Press **F7** or start with `cargo run --release -p chasm-desktop -- --visuals`. Horizon draws a moving landscape, Orbit wraps the waveform into rings and Scope plots the live signal. These work offline. A live preview stays in the bottom-right corner of every other view. Click it to open F7 with the same scene and video loop. Toggle **Browse clips** to give the visuals the full panel.
+**F6** shows pattern previews, a timeline and the current order step. Use left and right to select a pattern from the pool and up and down to select a song step. **Enter** inserts after that step. **Shift+Enter** appends. **R** replaces, **D** repeats and **Delete** removes. Drag steps or use Shift with up and down to reorder. Press **E** to edit the pattern at a step.
 
-Search [Wikimedia Commons](https://commons.wikimedia.org/) for a subject like waves, clouds or neon. Each page shows CC0, CC BY and CC BY-SA matches sorted by duration. Click a title to load a muted preview of the first six seconds or less. Preview decoding requires FFmpeg (`brew install ffmpeg` on macOS) and accepts downloads up to 64 MiB. Search and decoding run in the background.
+Selecting another pattern during playback queues it for the end of the current pattern. The transport shows the pending pattern with an arrow. The last choice wins. In Song mode Chasm jumps to the next occurrence in the order. An unlisted pattern plays once before the song resumes.
 
-Drag In and Out to trim the loop, then choose Free or sync the loop to 2, 4, 8 or 16 beats during playback. Use Blend to adjust its visibility under the graphics or choose Video only. Copy credit includes the source and license links. Check the original file page for reuse terms. The preview is temporary and stays separate from saved songs and WAV export.
+### Delay and reverb
+
+In **F3** select a track and scroll the right rack to **Shared Sends**. Set delay subdivision, feedback and tone for A. Set size, decay and damping for B. Track send bars control how much signal enters each effect. Individual delay and reverb inserts have independent settings beside the Wet slider. Stop ends sequencing, MIDI and video immediately and lets the audio decay until quiet, with a 30-second limit. WAV export keeps its two-second tail.
+
+### Visuals and video instruments
+
+Press **F7** or start with `cargo run --release -p chasm-desktop -- --visuals`. Horizon draws a moving landscape, Orbit wraps the waveform into rings and Scope plots the live signal. These work offline. Click the live preview in the bottom-right corner to expand it.
+
+**F9** opens the separate video player. Search [Wikimedia Commons](https://commons.wikimedia.org/) or open a local clip. Each search page shows CC0, CC BY and CC BY-SA matches sorted by duration. Import uses FFmpeg (`brew install ffmpeg` on macOS) and takes up to the first six seconds at 512×288 and 20 fps. Click a title, then Preview. Copy credit includes source and license links. Check the original file page for reuse terms.
+
+- **Load video + audio** switches the target instrument to Video. Notes trigger the clip and its mono soundtrack together. Silent clips stay silent. WAV includes the soundtrack.
+- **Attach picture only** preserves the current instrument’s sound, including hardware MIDI. Its notes trigger the picture. The latest active video trigger gets the player.
+- Edit the instrument’s frame In and Out points, Loop, Reverse, Pitch and Blend in F9 or the instrument panel. Blend controls picture opacity. C-4 at zero pitch plays at original speed in Free mode. Choose 2, 4, 8 or 16 beats to fit the trimmed clip to tempo. Changing pitch changes playback speed.
 
 ### Percussion tuning
 
 Kick, snare, hat and clap use C-2 as their reference. Play notes across the keyboard or transpose with Pitch (±48 semitones). Kick and snare bodies follow equal temperament. The hat, snare wires and clap shift their noise bands, with the highest frequencies compressed as they approach the sample rate limit. Tuning leaves the decay time and clap spacing intact.
 
 ### Filter envelope
+
+Drag A, D and R horizontally to adjust timing. Drag S vertically for sustain. Both the filter and amp envelopes also have sliders.
 
 Select Analog, Acid or Sampler in the instrument panel. Samples play dry by default. Moving cutoff, resonance or the filter envelope enables the sampler low-pass filter. Uncheck it to bypass without losing settings. The sample browser auditions the raw file. Use Test in the instrument panel to audition the processed sound. Filter Depth is measured in octaves. Positive values raise cutoff, negative values lower it, and zero leaves the original sound unchanged. The orange envelope has its own attack, decay, sustain and release. On Acid it modulates the existing accent sweep. Slides keep the envelope running.
 
@@ -98,7 +113,7 @@ Chasm periodically saves edits in the background and flushes the latest state on
 
 The browser accepts WAV, FLAC, MP3 and Ogg Vorbis. Samples decode to mono. [Openverse](https://api.openverse.org/v1/) searches anonymously for CC0 results. The duration filter applies within each ten-result page. Some providers offer compressed previews. The browser labels them and saves the audio you auditioned. Check the source link for details. Local files work offline. On macOS favorites, recent items and the SHA-256 cache live under `~/Library/Application Support/Chasm/`.
 
-**Save** writes version 1 JSON with relative paths and copies referenced audio to a sibling `samples/` directory. Move the JSON and that directory together. Source, title, creator, format, license and link travel with the sample. Limits include 64 MiB per file, 16 million decoded mono frames per sample and 512 MiB of unique decoded project audio.
+**Save** writes version 1 JSON with relative paths and copies referenced audio to a sibling `samples/` directory. Video clips use a sibling `videos/` folder with a 512 MiB limit on unique decoded video frames. Move the JSON and both asset folders together. Source, title, creator, format, license and link travel with the sample. Limits include 64 MiB per file, 16 million decoded mono frames per sample and 512 MiB of unique decoded project audio.
 
 **Open** also reads the browser project's compact JSON songs in [idm-songs](../idm-songs). It imports rows, notes, velocity, tempo, order repeats and numeric controller commands. Web-specific synths and drums map approximately to native presets. Save imported work to a new file to keep the original web version. The native editor supports 16 tracks with up to four voices each, 256 patterns, 256 rows per pattern and 4,096 order positions. IT modules, plugin hosting and free-form graph editing are outside this release.
 

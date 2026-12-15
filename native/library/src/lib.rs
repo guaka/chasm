@@ -199,7 +199,7 @@ fn is_asset(name: &str) -> bool {
     })
 }
 
-/// Save audio before replacing the JSON so failed saves preserve the previous project.
+/// Save media before replacing the JSON so failed saves preserve the previous project.
 pub fn save(path: &Path, song: &Song) -> Result<()> {
     write_atomic(path, &serde_json::to_vec(&portable_song(path, song)?)?)
 }
@@ -213,7 +213,7 @@ fn portable_song(path: &Path, song: &Song) -> Result<Song> {
     for sample in portable
         .instruments
         .iter_mut()
-        .filter_map(|i| i.sample.as_mut())
+        .flat_map(|i| i.sample.iter_mut().chain(i.video_audio.iter_mut()))
     {
         if !written.contains_key(&sample.path) {
             frames += sample.pcm.len();
@@ -236,6 +236,7 @@ fn portable_song(path: &Path, song: &Song) -> Result<Song> {
         }
         sample.path.clone_from(&written[&sample.path]);
     }
+    video::store(parent(path), &mut portable)?;
     Ok(portable)
 }
 
@@ -253,7 +254,7 @@ fn hydrate(path: &Path, mut song: Song) -> Result<Song> {
     for sample in song
         .instruments
         .iter_mut()
-        .filter_map(|i| i.sample.as_mut())
+        .flat_map(|i| i.sample.iter_mut().chain(i.video_audio.iter_mut()))
     {
         let name = sample
             .path
@@ -285,6 +286,7 @@ fn hydrate(path: &Path, mut song: Song) -> Result<Song> {
         sample.pcm = pcm.clone();
         sample.path = file.to_str().context("Non-UTF8 project path")?.to_owned();
     }
+    video::hydrate(&root, &mut song)?;
     song.validate()?;
     Ok(song)
 }

@@ -1,5 +1,5 @@
 use crate::{master::Master, voice::Voice};
-use engine::{Cell, FxKind, Kind, MAX_TRACKS, OFF, Song, Track};
+use engine::{Cell, FxKind, Kind, MAX_TRACKS, OFF, Song, TimeFx, Track};
 
 // An insert has a fixed memory budget. Taps older than 'valid' read as zero
 // after a patch change, so clearing state never touches a full delay line.
@@ -16,8 +16,8 @@ struct Insert {
 impl Insert {
     fn new(rate: u32) -> Self {
         Self {
-            // An eighth note at the minimum of 32 BPM needs 937.5 ms.
-            line: vec![0.; rate as usize],
+            // A quarter note at the minimum of 32 BPM needs 1.875 s.
+            line: vec![0.; 2 * rate as usize],
             head: 0,
             valid: 0,
             tone: 0.,
@@ -41,7 +41,7 @@ impl Insert {
         self.valid = (self.valid + 1).min(self.line.len());
     }
 
-    fn process(&mut self, input: f32, kind: FxKind, amount: f32, bpm: f32) -> f32 {
+    fn process(&mut self, input: f32, kind: FxKind, amount: f32, bpm: f32, params: &TimeFx) -> f32 {
         if self.kind != Some(kind) {
             self.kind = Some(kind);
             self.valid = 0;
@@ -61,15 +61,24 @@ impl Insert {
                 0.5 * (input + x)
             }
             FxKind::Delay => {
-                let x = self.tap(30. / bpm);
-                self.push(input + 0.46 * x);
-                x
+                let x = self.tap(params.delay_seconds(bpm));
+                // Darker repeats are progressively filtered through the feedback path.
+                self.tone = if params.tone == 1. {
+                    x
+                } else {
+                    self.tone + (0.01 + 0.99 * params.tone * params.tone) * (x - self.tone)
+                };
+                self.push(input + params.feedback * self.tone);
+                self.tone
             }
             FxKind::Reverb => {
-                let x = (self.tap(0.0311) + self.tap(0.0437) - self.tap(0.0593) + self.tap(0.0761))
+                let size = params.room_size;
+                let x = (self.tap(0.0311 * size) + self.tap(0.0437 * size)
+                    - self.tap(0.0593 * size)
+                    + self.tap(0.0761 * size))
                     * 0.25;
-                self.tone += 0.7 * (x - self.tone);
-                self.push(input + 0.94 * self.tone);
+                self.tone += (1. - params.damping) * (x - self.tone);
+                self.push(input + params.decay * self.tone);
                 self.tone
             }
         };
@@ -113,20 +122,15 @@ impl Lane {
                 Some(OFF..) => voice.off(),
                 Some(_) => {
                     if let Some(inst) = song.instruments.get(cell.instrument)
-                        && inst.kind != Kind::Midi
+                        && (inst.kind != Kind::Midi || inst.video.is_some())
                     {
                         voice.start(Cell { note, ..cell }, inst);
                         self.active |= 1 << slot;
                     } else {
                         // Hardware events are scheduled separately by the MIDI sink.
-                        voice.instrument = None;
+                        voice.silence();
                         self.active &= !(1 << slot);
                     }
-                }
-                None if cell.note.is_some() => {
-                    // A fresh main note replaces the entire previous chord.
-                    voice.instrument = None;
-                    self.active &= !(1 << slot);
                 }
                 None => {}
             }
@@ -136,7 +140,7 @@ impl Lane {
     fn silence(&mut self) {
         self.active = 0;
         for voice in &mut self.voices {
-            voice.instrument = None;
+            voice.silence();
         }
     }
 
@@ -159,8 +163,8 @@ impl Lane {
             let slot = remaining.trailing_zeros() as usize;
             remaining &= remaining - 1;
             let voice = &mut self.voices[slot];
-            x += voice.render(&song.instruments);
-            if voice.instrument.is_none() {
+            x += voice.render_at(&song.instruments, song.bpm);
+            if !voice.active() {
                 self.active &= !(1 << slot);
             }
         }
@@ -170,6 +174,7 @@ impl Lane {
                 fx.kind,
                 self.automation[i].unwrap_or(fx.amount),
                 song.bpm as f32,
+                &fx.params,
             );
         }
         x *= track.volume;
@@ -187,6 +192,7 @@ pub(crate) struct Mixer {
     audible: [bool; MAX_TRACKS],
     master: Master,
     pub reduction: [f32; 4],
+    pub silence_limit: u32,
     rate: f32,
 }
 
@@ -199,6 +205,7 @@ impl Mixer {
             audible: [false; MAX_TRACKS],
             master: Master::default(),
             reduction: [0.; 4],
+            silence_limit: 0,
             rate: rate as f32,
         };
         mixer.master.reset();
@@ -223,6 +230,21 @@ impl Mixer {
 
     pub fn update(&mut self, song: &Song) {
         self.master.update(&song.master_fx, self.rate);
+        let longest_chain = song
+            .tracks
+            .iter()
+            .map(|t| {
+                t.effects
+                    .iter()
+                    .filter(|effect| effect.kind == FxKind::Delay)
+                    .map(|fx| fx.params.delay_seconds(song.bpm as f32))
+                    .sum::<f32>()
+            })
+            .fold(0., f32::max);
+        // Include the shared delay plus margin for room and modulation taps.
+        self.silence_limit = ((longest_chain + song.returns.delay_seconds(song.bpm as f32) + 1.)
+            * self.rate)
+            .ceil() as u32;
         let solo = song.tracks.iter().any(|t| t.solo);
         for (index, lane) in self.lanes.iter_mut().enumerate() {
             self.audible[index] = song
@@ -256,6 +278,24 @@ impl Mixer {
         }
     }
 
+    /// Called once per block. Later slots win simultaneous triggers.
+    pub fn video_frame(&self, audition: &Voice) -> Option<(usize, usize)> {
+        let mut latest = audition.video_frame();
+        for lane in &self.lanes {
+            if lane.active == 0 {
+                continue;
+            }
+            for voice in &lane.voices {
+                if let Some(candidate) = voice.video_frame()
+                    && latest.is_none_or(|current| candidate.0 <= current.0)
+                {
+                    latest = Some(candidate);
+                }
+            }
+        }
+        latest.map(|(_, id, frame)| (id, frame))
+    }
+
     pub fn render(&mut self, song: &Song) -> [f32; 2] {
         let mut stereo = [0.; 2];
         let mut sends = [0.; 2];
@@ -267,8 +307,10 @@ impl Mixer {
                 stereo[1] += s[1];
             }
         }
-        let delay = self.aux[0].process(sends[0], FxKind::Delay, 1., song.bpm as f32);
-        let room = self.aux[1].process(sends[1], FxKind::Reverb, 1., song.bpm as f32);
+        let delay =
+            self.aux[0].process(sends[0], FxKind::Delay, 1., song.bpm as f32, &song.returns);
+        let room =
+            self.aux[1].process(sends[1], FxKind::Reverb, 1., song.bpm as f32, &song.returns);
         stereo[0] = (stereo[0] + delay + 0.8 * room) * song.master;
         stereo[1] = (stereo[1] + room + 0.8 * delay) * song.master;
         self.master.process(stereo, &mut self.reduction)
@@ -279,6 +321,40 @@ impl Mixer {
 mod tests {
     use super::*;
     use engine::{Instrument, RETRIG, Sample, Transport};
+
+    #[test]
+    fn impulse_response_reflects_timing_feedback_tone_size_decay_and_damping() {
+        fn impulse(kind: FxKind, fx: TimeFx) -> Vec<f32> {
+            let mut unit = Insert::new(10000);
+            (0..10000)
+                .map(|i| unit.process(if i == 0 { 1. } else { 0. }, kind, 1., 120., &fx))
+                .collect()
+        }
+        let mut fx = TimeFx::default();
+        let a = impulse(FxKind::Delay, fx);
+        assert_eq!(a[2500], 1.);
+        assert_eq!(a[5000], 0.46);
+        fx.delay_ticks = 6;
+        fx.feedback = 0.25;
+        let b = impulse(FxKind::Delay, fx);
+        assert_eq!(b[1250], 1.);
+        assert_eq!(b[2500], 0.25);
+        fx.tone = 0.2;
+        let c = impulse(FxKind::Delay, fx);
+        assert!(c[1250] < 0.1 && c[1251] > 0.);
+
+        let room = impulse(FxKind::Reverb, fx);
+        assert_eq!(room[311], 0.175);
+        fx.room_size = 2.;
+        fx.damping = 0.;
+        let big = impulse(FxKind::Reverb, fx);
+        assert!(big[..622].iter().all(|&x| x == 0.));
+        assert_eq!(big[622], 0.25);
+        assert!(big[1244] > 0.);
+        fx.decay = 0.;
+        let short = impulse(FxKind::Reverb, fx);
+        assert_eq!(short[1244], 0.);
+    }
 
     fn sampler() -> Song {
         let mut song = Song::blank();
@@ -330,7 +406,7 @@ mod tests {
     }
 
     #[test]
-    fn sparse_edits_release_one_slot_and_main_note_replaces_chord() {
+    fn sparse_edits_and_bass_changes_preserve_other_sample_cursors() {
         let song = sampler();
         let mut lane = Lane::new(48000);
         let render = |lane: &mut Lane| lane.render(&song.tracks[0], &song, &mut [0.; 2]);
@@ -354,8 +430,10 @@ mod tests {
             },
             &song,
         );
-        assert_eq!(render(&mut lane), [1. / 64.; 2]);
-        assert_eq!(lane.active, 1);
+        // The new bass starts at sample 1. The held voices have advanced
+        // three frames at 2x and 8x, so they contribute samples 7 and 9.
+        assert_eq!(render(&mut lane), [17. / 64.; 2]);
+        assert_eq!(lane.active, 0b1011);
         lane.row(
             Cell {
                 note: Some(OFF),

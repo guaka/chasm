@@ -3,6 +3,77 @@ use fundsp::hacker32::{An, LowpassMode, Svf, U1, WaveSynth, lowpass, saw, square
 use fundsp::hacker32::{BandpassMode, bandpass};
 use std::f32::consts::TAU;
 
+// Video clips use 20 fps RGB and a 48 kHz source timebase, including
+// silent clips attached to drums, MIDI and other independently gated sounds.
+const FRAME_BYTES: usize = 512 * 288 * 3;
+const FRAME_SAMPLES: usize = 48000 / 20;
+
+#[derive(Default)]
+struct VideoClock {
+    instrument: usize,
+    age: u64,
+    cursor: f64,
+    frame: usize,
+}
+
+impl VideoClock {
+    fn step(&mut self, bank: &[Instrument], note: f32, rate: f32, bpm: f64) -> Option<f32> {
+        let inst = bank.get(self.instrument)?;
+        let frames = inst.video.as_ref()?.pixels.len() / FRAME_BYTES;
+        let start = usize::from(inst.video_start) * FRAME_SAMPLES;
+        let end = if inst.video_end == 0 {
+            frames
+        } else {
+            frames.min(inst.video_end as usize)
+        } * FRAME_SAMPLES;
+        let len = end.saturating_sub(start);
+        if len == 0 {
+            return None;
+        }
+        // Snap tiny accumulated floating point errors at beat boundaries.
+        if self.cursor + 1e-6 >= len as f64 {
+            if !inst.video_loop {
+                return None;
+            }
+            self.cursor = self.cursor.max(len as f64) % len as f64;
+        }
+        let offset = (self.cursor + 1e-6) as usize;
+        let index = |i| {
+            if inst.video_reverse {
+                end - 1 - i
+            } else {
+                start + i
+            }
+        };
+        let source = index(offset);
+        self.frame = source / FRAME_SAMPLES;
+        let mut audio = 0.;
+        if inst.kind == Kind::Video
+            && let Some(s) = inst.sample.as_ref()
+        {
+            let next = if offset + 1 < len {
+                offset + 1
+            } else if inst.video_loop {
+                0
+            } else {
+                offset
+            };
+            let from = s.pcm.get(source).copied().unwrap_or(0.);
+            let to = s.pcm.get(index(next)).copied().unwrap_or(0.);
+            audio = from + (to - from) * (self.cursor - offset as f64).max(0.) as f32;
+        }
+        let samples_per_second = if inst.video_beats == 0 {
+            48000.
+        } else {
+            len as f64 * bpm / (60. * f64::from(inst.video_beats))
+        };
+        let ratio = (f64::from(note - 60. + inst.video_pitch) / 12.).exp2();
+        self.cursor += samples_per_second * ratio / f64::from(rate);
+        self.age += 1;
+        Some(audio)
+    }
+}
+
 // One independently gated voice per note slot. FunDSP prepares its band-limited
 // wavetables here, before the device stream starts.
 pub(crate) struct Voice {
@@ -19,6 +90,7 @@ pub(crate) struct Voice {
     velocity: f32,
     accent: f32,
     sample_pos: f64,
+    video: Option<VideoClock>,
     pitch_hz: f32,
     noise: u32,
     drum_phase: f32,
@@ -51,6 +123,7 @@ impl Voice {
             velocity: 0.,
             accent: 0.,
             sample_pos: 0.,
+            video: None,
             pitch_hz: 0.,
             noise: 0x12ab34cd,
             drum_phase: 0.,
@@ -58,19 +131,37 @@ impl Voice {
         }
     }
 
+    pub fn silence(&mut self) {
+        self.instrument = None;
+        self.video = None;
+    }
+
+    pub fn active(&self) -> bool {
+        self.instrument.is_some() || self.video.is_some()
+    }
+
     pub fn off(&mut self) {
+        self.video = None;
+        self.release_audio();
+    }
+
+    pub fn release_audio(&mut self) {
         self.release
             .get_or_insert((self.age, self.amplitude, self.filter_level));
     }
 
     pub fn retrigger(&mut self, bank: &[Instrument], volume: u16) {
+        if let Some(video) = &mut self.video {
+            video.cursor = 0.;
+            video.age = 0;
+        }
         // Completed one-shots and note-offs cannot be revived by Qxy.
         let Some(id) = self.instrument else { return };
         let Some(inst) = bank.get(id) else { return };
         if self.release.is_some() || inst.kind == Kind::Midi {
             return;
         }
-        if inst.kind == Kind::Sampler {
+        if matches!(inst.kind, Kind::Sampler | Kind::Video) {
             // Schism rewinds the sample without resetting instrument envelopes.
             self.sample_pos = 0.;
         } else {
@@ -89,7 +180,11 @@ impl Voice {
     pub fn start(&mut self, cell: Cell, inst: &Instrument) {
         let slide =
             cell.fx == 5 && inst.kind == Kind::Acid && self.instrument == Some(cell.instrument);
-        self.instrument = Some(cell.instrument);
+        self.instrument = (inst.kind != Kind::Midi).then_some(cell.instrument);
+        self.video = inst.video.as_ref().map(|_| VideoClock {
+            instrument: cell.instrument,
+            ..Default::default()
+        });
         self.note = f32::from(cell.note.unwrap_or(60));
         self.velocity = f32::from(cell.volume) / 127.;
         self.accent = if cell.fx == 6 {
@@ -136,6 +231,10 @@ impl Voice {
         }
     }
 
+    pub fn video_frame(&self) -> Option<(u64, usize, usize)> {
+        self.video.as_ref().map(|v| (v.age, v.instrument, v.frame))
+    }
+
     fn sample(&mut self, inst: &Instrument, ratio: f32) -> f32 {
         let Some(s) = &inst.sample else {
             self.instrument = None;
@@ -157,8 +256,9 @@ impl Voice {
         } else {
             p
         };
-        let at = |i| s.pcm[if inst.reverse { end - 1 - i } else { start + i }];
-        let value = at(p) + self.sample_pos.fract() as f32 * (at(next) - at(p));
+        let index = |i| if inst.reverse { end - 1 - i } else { start + i };
+        let sample = s.pcm[index(p)];
+        let value = sample + self.sample_pos.fract() as f32 * (s.pcm[index(next)] - sample);
         self.sample_pos += f64::from(ratio) * f64::from(s.rate) / f64::from(self.hz);
         value
     }
@@ -250,7 +350,21 @@ impl Voice {
         self.filter.tick(&[sig, cutoff, q].into())[0].tanh()
     }
 
-    pub fn render(&mut self, instruments: &[Instrument]) -> f32 {
+    #[cfg(test)]
+    fn render(&mut self, instruments: &[Instrument]) -> f32 {
+        self.render_at(instruments, 120.)
+    }
+
+    pub fn render_at(&mut self, instruments: &[Instrument], bpm: f64) -> f32 {
+        // Video attachment may outlive a drum, MIDI event or short sample.
+        let mut video_audio = 0.;
+        if let Some(clock) = &mut self.video {
+            if let Some(value) = clock.step(instruments, self.note, self.hz, bpm) {
+                video_audio = value;
+            } else {
+                self.video = None;
+            }
+        }
         let Some(inst) = self.instrument.and_then(|id| instruments.get(id)) else {
             return 0.;
         };
@@ -274,8 +388,16 @@ impl Voice {
             return 0.;
         }
         let raw = match inst.kind {
-            Kind::Sampler => {
-                let dry = self.sample(inst, ratio);
+            Kind::Sampler | Kind::Video => {
+                let dry = if inst.kind == Kind::Video {
+                    if self.video.is_none() {
+                        self.instrument = None;
+                        return 0.;
+                    }
+                    video_audio
+                } else {
+                    self.sample(inst, ratio)
+                };
                 if inst.sample_filter {
                     self.lowpass(dry, t, inst, 1.)
                 } else {

@@ -73,11 +73,10 @@ impl TrackClock {
             if self.retrig && cell.value != 0 {
                 self.memory = cell.value;
             }
-            if cell.note.is_some() {
-                self.held = 0;
-            }
             let mut onset = false;
-            if cell.note != Some(OFF) {
+            if cell.note == Some(OFF) {
+                self.held = 0;
+            } else {
                 for (i, note) in std::iter::once(cell.note)
                     .chain(cell.extra_notes)
                     .enumerate()

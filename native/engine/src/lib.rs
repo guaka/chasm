@@ -46,6 +46,8 @@ pub struct Song {
     pub master: f32,
     #[serde(default)]
     pub master_fx: MasterFx,
+    #[serde(default)]
+    pub returns: TimeFx,
     pub midi_clock: bool,
     pub tracks: Vec<Track>,
     pub instruments: Vec<Instrument>,
@@ -171,10 +173,66 @@ pub enum FxKind {
 pub struct Effect {
     pub kind: FxKind,
     pub amount: f32,
+    #[serde(default)]
+    pub params: TimeFx,
+}
+
+/// Both the shared sends and each insert retain their own settings when the
+/// insert type changes. Delay divisions are expressed in 24 PPQN MIDI ticks.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TimeFx {
+    pub delay_ticks: u8,
+    pub feedback: f32,
+    pub tone: f32,
+    pub room_size: f32,
+    pub decay: f32,
+    pub damping: f32,
+}
+
+impl Default for TimeFx {
+    fn default() -> Self {
+        Self {
+            delay_ticks: 12,
+            feedback: 0.46,
+            tone: 1.,
+            room_size: 1.,
+            decay: 0.94,
+            damping: 0.3,
+        }
+    }
+}
+
+impl TimeFx {
+    pub const DIVISIONS: [(u8, &'static str); 9] = [
+        (3, "1/32"),
+        (4, "1/16 triplet"),
+        (6, "1/16"),
+        (8, "1/8 triplet"),
+        (9, "1/16 dotted"),
+        (12, "1/8"),
+        (16, "1/4 triplet"),
+        (18, "1/8 dotted"),
+        (24, "1/4"),
+    ];
+
+    pub fn delay_seconds(&self, bpm: f32) -> f32 {
+        f32::from(self.delay_ticks) * 2.5 / bpm
+    }
+
+    fn valid(&self) -> bool {
+        Self::DIVISIONS.iter().any(|&(n, _)| n == self.delay_ticks)
+            && (0.0..=0.98).contains(&self.feedback)
+            && (0.0..=1.0).contains(&self.tone)
+            && (0.25..=2.0).contains(&self.room_size)
+            && (0.0..=0.99).contains(&self.decay)
+            && (0.0..=0.98).contains(&self.damping)
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
     Sampler,
+    Video,
     Analog,
     Kick,
     Snare,
@@ -183,6 +241,18 @@ pub enum Kind {
     Acid,
     Midi,
 }
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Video {
+    pub title: String,
+    pub creator: String,
+    pub license: String,
+    pub license_url: String,
+    pub page: String,
+    pub path: String,
+    #[serde(skip)]
+    pub pixels: Arc<[u8]>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Sample {
     pub path: String,
@@ -225,6 +295,25 @@ pub struct Instrument {
     pub name: String,
     pub kind: Kind,
     pub sample: Option<Sample>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<Video>,
+    /// Alternate soundtrack. The active engine always reads sample.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_audio: Option<Sample>,
+    #[serde(default)]
+    pub video_start: u16,
+    #[serde(default)]
+    pub video_end: u16,
+    #[serde(default)]
+    pub video_reverse: bool,
+    #[serde(default)]
+    pub video_loop: bool,
+    #[serde(default)]
+    pub video_beats: u8,
+    #[serde(default)]
+    pub video_pitch: f32,
+    #[serde(default = "full_blend")]
+    pub video_blend: f32,
     pub device: String,
     pub channel: u8,
     pub program: u8,
@@ -242,6 +331,9 @@ pub struct Instrument {
     pub detune: f32,
     pub lfo: f32,
 }
+fn full_blend() -> f32 {
+    1.
+}
 impl Default for Instrument {
     fn default() -> Self {
         Self {
@@ -250,6 +342,15 @@ impl Default for Instrument {
             name: "Analog".into(),
             kind: Kind::Analog,
             sample: None,
+            video: None,
+            video_audio: None,
+            video_start: 0,
+            video_end: 0,
+            video_reverse: false,
+            video_loop: false,
+            video_beats: 0,
+            video_pitch: 0.,
+            video_blend: 1.,
             device: String::new(),
             channel: 0,
             program: 128,
@@ -282,7 +383,7 @@ impl Instrument {
                 i.cutoff = 850.;
                 i.sustain = 0.27;
             }
-            Kind::Sampler => {
+            Kind::Sampler | Kind::Video => {
                 i.attack = 0.;
                 i.sustain = 1.;
             }
@@ -319,6 +420,7 @@ impl Song {
             ticks: 6,
             master: 0.75,
             master_fx: MasterFx::default(),
+            returns: TimeFx::default(),
             midi_clock: true,
             patterns: vec![Pattern::new(32, MAX_TRACKS)],
             order: vec![0],
@@ -350,6 +452,7 @@ impl Song {
         );
         let unit = |x: &f32| (0.0..=1.).contains(x);
         ensure!(unit(&self.master), "Invalid master level");
+        ensure!(self.returns.valid(), "Invalid send settings");
         let fx = self.master_fx;
         ensure!(
             (40.0..=500.).contains(&fx.low_hz)
@@ -365,7 +468,9 @@ impl Song {
         for t in &self.tracks {
             ensure!(
                 t.effects.len() <= 4
-                    && t.effects.iter().all(|e| unit(&e.amount))
+                    && t.effects
+                        .iter()
+                        .all(|e| unit(&e.amount) && e.params.valid())
                     && unit(&t.volume)
                     && unit(&t.pan.abs())
                     && t.sends.iter().all(unit),
@@ -374,7 +479,13 @@ impl Song {
         }
         for i in &self.instruments {
             ensure!(
-                i.channel < 16
+                i.video_start < 120
+                    && i.video_end <= 120
+                    && (i.video_end == 0 || i.video_start < i.video_end)
+                    && matches!(i.video_beats, 0 | 2 | 4 | 8 | 16)
+                    && unit(&i.video_blend)
+                    && i.video_pitch.abs() <= 48.
+                    && i.channel < 16
                     && i.program <= 128
                     && unit(&i.start)
                     && unit(&i.end)
@@ -436,6 +547,7 @@ impl Default for Song {
         s.tracks[3].effects.push(Effect {
             kind: FxKind::Distortion,
             amount: 0.18,
+            params: TimeFx::default(),
         });
         for section in 0..2 {
             let mut p = Pattern::new(32, MAX_TRACKS);
@@ -500,6 +612,8 @@ pub struct Transport {
     first: bool,
     tracks: [TrackClock; MAX_TRACKS],
     last_pattern: Option<usize>,
+    queued: Option<usize>,
+    one_shot: Option<usize>,
 }
 impl Transport {
     pub fn new(pattern: Option<usize>) -> Self {
@@ -512,8 +626,20 @@ impl Transport {
             first: true,
             tracks: [TrackClock::default(); MAX_TRACKS],
             last_pattern: None,
+            queued: None,
+            one_shot: None,
         }
     }
+    pub fn queue_pattern(&mut self, pattern: usize) {
+        self.queued = Some(pattern);
+    }
+    pub fn order_position(&self) -> Option<usize> {
+        self.pattern
+            .or(self.one_shot)
+            .is_none()
+            .then_some(self.order)
+    }
+
     /// Phase in BPM-samples preserves fractional ticks across live tempo edits.
     pub fn advance(&mut self, s: &Song, rate: u32) -> Option<Tick> {
         let threshold = rate as f64 * 2.5;
@@ -529,6 +655,7 @@ impl Transport {
         self.order %= s.order.len();
         let mut pattern = self
             .pattern
+            .or(self.one_shot)
             .unwrap_or(s.order[self.order])
             .min(s.patterns.len() - 1);
         let mut wrapped = false;
@@ -539,11 +666,32 @@ impl Transport {
         if self.row >= s.patterns[pattern].length() {
             self.row = 0;
             self.tick = 0;
-            if self.pattern.is_none() {
-                self.order = (self.order + 1) % s.order.len();
-                pattern = s.order[self.order];
+            let queued = self.queued.take().filter(|&p| p < s.patterns.len());
+            if let Some(current) = &mut self.pattern {
+                if let Some(next) = queued {
+                    *current = next;
+                    pattern = next;
+                }
+            } else {
+                self.one_shot = None;
+                let next = (self.order + 1) % s.order.len();
+                if let Some(target) = queued {
+                    // Cue the next occurrence. An unlisted pattern plays once
+                    // before resuming the original sequence.
+                    if let Some(index) = (next..s.order.len())
+                        .chain(0..next)
+                        .find(|&i| s.order[i] == target)
+                    {
+                        self.order = index;
+                    } else {
+                        self.one_shot = Some(target);
+                    }
+                } else {
+                    self.order = next;
+                }
+                pattern = self.one_shot.unwrap_or(s.order[self.order]);
             }
-            wrapped = self.order == 0;
+            wrapped = self.order == 0 && self.one_shot.is_none();
         }
         let p = &s.patterns[pattern];
         let mut track_rows = [0; MAX_TRACKS];
@@ -571,5 +719,40 @@ impl Transport {
         };
         self.tick += 1;
         Some(t)
+    }
+}
+
+#[cfg(test)]
+mod time_fx_tests {
+    use super::*;
+
+    #[test]
+    fn old_projects_load_and_new_projects_keep_independent_send_and_insert_settings() {
+        let mut legacy = serde_json::to_value(Song::default()).unwrap();
+        legacy.as_object_mut().unwrap().remove("returns");
+        legacy["tracks"][3]["effects"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("params");
+        let mut song: Song = serde_json::from_value(legacy).unwrap();
+        assert_eq!(song.returns, TimeFx::default());
+        let insert = &mut song.tracks[3].effects[0];
+        assert_eq!(insert.params, TimeFx::default());
+        insert.kind = FxKind::Delay;
+        insert.params.delay_ticks = 18;
+        song.returns.feedback = 0.22;
+        song.returns.damping = 0.82;
+        let mut loaded: Song = serde_json::from_slice(&serde_json::to_vec(&song).unwrap()).unwrap();
+        loaded.validate().unwrap();
+        assert_eq!(loaded.returns, song.returns);
+        assert_eq!(
+            loaded.tracks[3].effects[0].params,
+            song.tracks[3].effects[0].params
+        );
+        loaded.tracks[3].effects[0].params.delay_ticks = 0;
+        assert!(loaded.validate().is_err());
+        loaded.tracks[3].effects.clear();
+        loaded.returns.feedback = 1.;
+        assert!(loaded.validate().is_err());
     }
 }
