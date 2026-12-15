@@ -63,6 +63,8 @@ pub struct Song {
     pub video_layers_cleared: bool,
     #[serde(default)]
     pub master_scene: usize,
+    #[serde(default = "default_scene_depth")]
+    pub scene_depth: f32,
     pub version: u32,
     pub bpm: f64,
     pub ticks: u8,
@@ -416,6 +418,10 @@ impl Instrument {
     }
 }
 
+fn default_scene_depth() -> f32 {
+    0.72
+}
+
 impl Song {
     pub fn add_video_layer(&mut self, track: usize) {
         if track < self.tracks.len() && !self.video_layers.iter().any(|l| l.track == track) {
@@ -465,6 +471,7 @@ impl Song {
             ticks: 6,
             master: 0.75,
             master_fx: MasterFx::default(),
+            scene_depth: default_scene_depth(),
             video_layers: Vec::new(),
             video_layers_cleared: false,
             master_scene: 0,
@@ -499,6 +506,7 @@ impl Song {
             "Invalid song order"
         );
         let unit = |x: &f32| (0.0..=1.).contains(x);
+        ensure!(unit(&self.scene_depth), "Invalid scene depth");
         ensure!(unit(&self.master), "Invalid master level");
         ensure!(self.returns.valid(), "Invalid send settings");
         ensure!(self.master_scene < 4, "Invalid master scene");

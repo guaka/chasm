@@ -8,6 +8,7 @@ mod order;
 mod panels;
 mod samples;
 mod session;
+mod space;
 mod video;
 mod visuals;
 use editor::Cursor;

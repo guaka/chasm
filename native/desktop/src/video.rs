@@ -218,7 +218,7 @@ impl Deck {
             return;
         }
         let frame = frame.min(count - 1);
-        self.picture.paint(&p, r, video, frame, blend);
+        self.picture.paint(&p, r, video, frame, blend, None);
         p.rect_filled(
             Rect::from_min_size(
                 r.left_bottom() - vec2(0., 2.),
@@ -231,7 +231,15 @@ impl Deck {
 }
 
 impl Picture {
-    pub(super) fn paint(&mut self, p: &Painter, r: Rect, video: &Video, frame: usize, blend: f32) {
+    pub(super) fn paint(
+        &mut self,
+        p: &Painter,
+        r: Rect,
+        video: &Video,
+        frame: usize,
+        blend: f32,
+        camera: Option<space::Camera>,
+    ) {
         if blend <= 0. || frame >= video.pixels.len() / FRAME {
             return;
         }
@@ -252,12 +260,20 @@ impl Picture {
             self.current = Some((video.path.clone(), frame));
         }
         let size = vec2(WIDTH as f32, HEIGHT as f32);
+        let fitted = Rect::from_center_size(
+            r.center(),
+            size * (r.width() / size.x).min(r.height() / size.y),
+        );
+        let texture = self.texture.as_ref().unwrap().id();
+        if let Some(camera) = camera
+            && camera.depth > 0.
+        {
+            p.add(Shape::mesh(camera.screen(fitted, texture, blend)));
+            return;
+        }
         p.image(
-            self.texture.as_ref().unwrap().id(),
-            Rect::from_center_size(
-                r.center(),
-                size * (r.width() / size.x).min(r.height() / size.y),
-            ),
+            texture,
+            fitted,
             Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
             Color32::from_white_alpha((blend * 255.) as u8),
         );

@@ -97,6 +97,11 @@ impl Stage {
             if layer.opacity <= 0. || !song.audible(track) {
                 continue;
             }
+            let camera = space::Camera {
+                time: t,
+                depth: song.scene_depth,
+                phase: track as f32 * 2.4,
+            };
             let area = layer_rect(rect, layer);
             match layer.source {
                 LayerSource::Instrument | LayerSource::Clip(_) => {
@@ -107,7 +112,7 @@ impl Stage {
                         };
                         player.audition_video().filter(|(id, _)| *id == source)
                     });
-                    self.paint_clip(&painter, area, song, layer, active);
+                    self.paint_clip(&painter, area, song, layer, active, Some(camera));
                 }
                 source => {
                     let mode = match source {
@@ -119,6 +124,9 @@ impl Stage {
                     p.multiply_opacity(layer.opacity);
                     let wave = player.visual_track(track);
                     let energy = player.track_meter(track).clamp(0., 1.).sqrt();
+                    if camera.graphics(&p, area, source, energy, &wave) {
+                        continue;
+                    }
                     scene(&p, area, mode, t, energy, pulse * energy, &wave);
                 }
             }
@@ -132,6 +140,7 @@ impl Stage {
         song: &Song,
         layer: &VideoLayer,
         active: Option<(usize, usize)>,
+        camera: Option<space::Camera>,
     ) {
         if let Some((id, frame)) = active
             && let Some(i) = song.instruments.get(id)
@@ -143,6 +152,7 @@ impl Stage {
                 clip,
                 frame,
                 i.video_blend * layer.opacity,
+                camera,
             );
         }
     }
@@ -254,6 +264,19 @@ impl App {
                 .clicked()
             {
                 self.visuals.hide_layers = !self.visuals.hide_layers;
+            }
+            if !self.visuals.hide_layers {
+                ui.separator();
+                let mut depth = self.song.scene_depth;
+                let slider = ui.add(Slider::new(&mut depth, 0.0..=1.0).text("3D depth"));
+                if slider.drag_started() || (slider.changed() && !slider.dragged()) {
+                    self.remember();
+                }
+                if slider.changed() {
+                    self.song.scene_depth = depth;
+                    self.dirty = true;
+                    self.revision += 1;
+                }
             }
         });
         let h = ui.available_height();
@@ -640,6 +663,7 @@ mod tests {
                         &song,
                         &song.video_layers[0],
                         active,
+                        None,
                     );
                 }
             });

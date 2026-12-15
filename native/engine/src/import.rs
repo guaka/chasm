@@ -222,3 +222,18 @@ fn migrate_video_tracks_once_including_nondefault_instruments() {
             .is_empty()
     );
 }
+
+#[test]
+fn depth_defaults_and_round_trips() {
+    let mut song = Song::blank();
+    song.scene_depth = 0.34;
+    let mut value = serde_json::to_value(&song).unwrap();
+    assert_eq!(Song::from_value(value.clone()).unwrap().scene_depth, 0.34);
+    value.as_object_mut().unwrap().remove("scene_depth");
+    assert_eq!(
+        Song::from_value(value).unwrap().scene_depth,
+        Song::blank().scene_depth
+    );
+    song.scene_depth = 1.1;
+    assert!(song.validate().is_err());
+}
