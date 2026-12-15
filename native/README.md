@@ -91,6 +91,8 @@ Press **F7** or start with `cargo run --release -p chasm-desktop -- --visuals`. 
 
 In the **F2** pattern sidebar or **F3** mixer track settings, choose **Horizon**, **Orbit** or **Scope** under **Track / Visuals**. This adds the layer automatically. **Off** removes it. Use **F7** to arrange layers. Each uses only that track’s signal. Video layers play their instrument clip or another Video instrument’s picture. Older audio attachments stay stored but no longer trigger video loops.
 
+Double-click the corner preview or F7 canvas to show just the visual mix in fullscreen. Double-click again or press Esc to return. Space toggles playback. Clips blend adjacent frames using the audio clock, including in reverse. **Glitch** adds colored horizontal strips that ease into each beat.
+
 Use **F7 → 3D depth** to adjust curved video screens and perspective in Horizon, Orbit and Scope. Zero restores the flat view. This setting is saved with the song. F9 shows the original video.
 
 Drag in the bottom-right preview or the large scene to position the selected layer. A click on the small preview still opens F7. Use the layer arrows to reorder, adjust Size and Opacity, or click Center to reset the position. Projects and autosave remember the mix.

@@ -3,6 +3,7 @@ use engine::*;
 use std::{path::PathBuf, sync::mpsc, time::Duration};
 mod editor;
 mod envelope;
+mod glitch;
 mod mixer;
 mod order;
 mod panels;
@@ -72,10 +73,17 @@ enum Completed {
     Found(Vec<library::Item>),
     Fetched(Box<(library::Item, Sample)>),
 }
+struct Presentation {
+    previous: View,
+    already_fullscreen: bool,
+    entered: bool,
+}
 struct App {
     song: Song,
     player: audio::Player,
     view: View,
+    presentation: Option<Presentation>,
+    preview_click: Option<(View, f64, Pos2)>,
     pattern: usize,
     instrument: usize,
     browser_target: Option<usize>,
@@ -131,6 +139,8 @@ impl App {
             song,
             player,
             view: View::Pattern,
+            presentation: None,
+            preview_click: None,
             pattern: 0,
             instrument: 0,
             browser_target: None,
@@ -465,6 +475,86 @@ impl eframe::App for App {
     }
 }
 impl App {
+    fn enter_presentation(&mut self, ctx: &Context, previous: View) {
+        let already_fullscreen = ctx.input(|i| i.viewport().fullscreen == Some(true));
+        self.presentation = Some(Presentation {
+            previous,
+            already_fullscreen,
+            entered: already_fullscreen,
+        });
+        self.preview_click = None;
+        self.cursor.held = None;
+        self.view = View::Visuals;
+        if !already_fullscreen {
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+        }
+        ctx.request_repaint();
+    }
+
+    fn show_presentation(&mut self, ctx: &Context) -> bool {
+        let (now, click) = ctx.input(|i| {
+            (
+                i.time,
+                i.pointer
+                    .interact_pos()
+                    .filter(|_| i.pointer.primary_clicked()),
+            )
+        });
+        let mut double = false;
+        if let Some((origin, when, pos)) = self.preview_click {
+            if self.view != View::Visuals || now - when > 0.35 || self.confirm.is_some() {
+                self.preview_click = None;
+            } else if let Some(next) = click {
+                self.preview_click = None;
+                double = next.distance(pos) < 8.;
+                if double && self.presentation.is_none() {
+                    self.enter_presentation(ctx, origin);
+                    return true;
+                }
+            }
+        }
+        let Some(state) = &mut self.presentation else {
+            return false;
+        };
+        let full = ctx.input(|i| i.viewport().fullscreen);
+        state.entered |= full == Some(true);
+        if double
+            || ctx.input(|i| i.key_pressed(Key::Escape))
+            || self.confirm.is_some()
+            || (state.entered && full == Some(false))
+        {
+            if !state.already_fullscreen {
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+            }
+            self.view = state.previous;
+            self.presentation = None;
+            self.preview_click = None;
+            ctx.request_repaint();
+            return true;
+        }
+        if let Some(pos) = click {
+            self.preview_click = Some((self.view, now, pos));
+        }
+        if ctx.input(|i| i.key_pressed(Key::F8)) {
+            self.player.stop();
+        } else if ctx.input(|i| i.key_pressed(Key::F5)) {
+            self.play();
+        } else if ctx.input(|i| i.key_pressed(Key::Space)) {
+            if self.player.position().is_some() {
+                self.player.stop()
+            } else {
+                self.play()
+            }
+        }
+        ctx.set_cursor_icon(CursorIcon::None);
+        CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+            self.visuals
+                .paint(ui, &self.player, &self.song, ui.max_rect());
+        });
+        ctx.request_repaint();
+        true
+    }
+
     fn draw(&mut self, ctx: &Context) {
         self.poll();
         ctx.request_repaint_after(Duration::from_millis(if self.player.position().is_some() {
@@ -484,6 +574,10 @@ impl App {
             } else {
                 return;
             }
+        }
+        if self.show_presentation(ctx) {
+            self.autosave();
+            return;
         }
         let track_tab = self.view == View::Pattern
             && self.confirm.is_none()
@@ -671,6 +765,51 @@ mod tests {
         app.undo();
         app.undo();
         assert_eq!((app.pattern, app.cursor.ch, app.instrument), (0, 3, 7));
+    }
+
+    #[test]
+    #[ignore = "Opens the default audio device"]
+    fn double_click_presents_and_restores_view() {
+        let ctx = Context::default();
+        let mut app = App::new(&ctx);
+        let mut time = 0.;
+        let mut click = |app: &mut App, pos: Pos2| {
+            for pressed in [true, false] {
+                time += 0.045;
+                let input = RawInput {
+                    time: Some(time),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100., 680.))),
+                    events: vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| app.draw(ctx));
+            }
+        };
+        let corner = pos2(990., 565.);
+        draw(&ctx, &mut app, vec![Event::PointerMoved(corner)]);
+        click(&mut app, corner);
+        assert!(app.view == View::Visuals && app.presentation.is_none());
+        click(&mut app, corner);
+        assert!(app.presentation.is_some());
+        let center = pos2(410., 320.);
+        click(&mut app, center);
+        click(&mut app, center);
+        assert!(app.presentation.is_none() && app.view == View::Pattern);
+        app.view = View::Visuals;
+        draw(&ctx, &mut app, vec![Event::PointerMoved(center)]);
+        click(&mut app, pos2(320., 290.));
+        click(&mut app, pos2(320., 290.));
+        assert!(app.presentation.is_some());
+        draw(&ctx, &mut app, vec![key(Key::Escape)]);
+        assert!(app.presentation.is_none() && app.view == View::Visuals);
     }
 
     #[test]

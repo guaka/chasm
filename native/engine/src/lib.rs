@@ -45,6 +45,7 @@ pub enum LayerSource {
     Horizon,
     Orbit,
     Scope,
+    Glitch,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VideoLayer {

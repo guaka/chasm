@@ -1,7 +1,12 @@
 use super::*;
 use std::f32::consts::TAU;
 
-const GRAPHICS: [LayerSource; 3] = [LayerSource::Horizon, LayerSource::Orbit, LayerSource::Scope];
+const GRAPHICS: [LayerSource; 4] = [
+    LayerSource::Horizon,
+    LayerSource::Orbit,
+    LayerSource::Scope,
+    LayerSource::Glitch,
+];
 
 fn video_track(song: &Song, track: usize) -> bool {
     song.instruments[track].kind == Kind::Video
@@ -26,6 +31,7 @@ fn video_track(song: &Song, track: usize) -> bool {
 pub(super) fn initialize(song: &mut Song) {
     if song.video_layers.is_empty()
         && !song.video_layers_cleared
+        && song.master_scene != 3
         && let Some(&source) = GRAPHICS.get(song.master_scene)
         && let Some(track) = (0..song.tracks.len()).find(|&ch| !video_track(song, ch))
     {
@@ -65,6 +71,7 @@ fn set_graphics(song: &mut Song, track: usize, source: Option<LayerSource>) {
 #[derive(Default)]
 pub struct Stage {
     pictures: [video::Picture; MAX_TRACKS],
+    glitches: [glitch::Glitch; MAX_TRACKS],
     pub(super) selected: Option<usize>,
     hide_layers: bool,
 }
@@ -82,7 +89,10 @@ fn move_layer(layer: &mut VideoLayer, delta: Vec2, canvas: Rect) {
 }
 
 impl Stage {
-    fn paint(&mut self, ui: &Ui, player: &audio::Player, song: &Song, rect: Rect) {
+    pub(super) fn paint(&mut self, ui: &Ui, player: &audio::Player, song: &Song, rect: Rect) {
+        if player.position().is_some() || player.video_frame().is_some() {
+            ui.ctx().request_repaint();
+        }
         let beats = player.visual_beats();
         let pulse = if player.position().is_some() {
             (1. - beats.fract()).powi(4)
@@ -105,12 +115,14 @@ impl Stage {
             let area = layer_rect(rect, layer);
             match layer.source {
                 LayerSource::Instrument | LayerSource::Clip(_) => {
-                    let active = player.track_video(track).or_else(|| {
+                    let active = player.track_video_position(track).or_else(|| {
                         let source = match layer.source {
                             LayerSource::Clip(id) => id,
                             _ => track,
                         };
-                        player.audition_video().filter(|(id, _)| *id == source)
+                        player
+                            .audition_video_position()
+                            .filter(|(id, _)| *id == source)
                     });
                     self.paint_clip(&painter, area, song, layer, active, Some(camera));
                 }
@@ -124,6 +136,10 @@ impl Stage {
                     p.multiply_opacity(layer.opacity);
                     let wave = player.visual_track(track);
                     let energy = player.track_meter(track).clamp(0., 1.).sqrt();
+                    if source == LayerSource::Glitch {
+                        self.glitches[track].paint(&p, area, energy, pulse * energy, &wave);
+                        continue;
+                    }
                     if camera.graphics(&p, area, source, energy, &wave) {
                         continue;
                     }
@@ -150,7 +166,7 @@ impl Stage {
                 painter,
                 rect,
                 clip,
-                frame,
+                video::Moment::instrument(i, frame),
                 i.video_blend * layer.opacity,
                 camera,
             );
@@ -171,6 +187,7 @@ fn source_name(source: LayerSource, song: &Song) -> String {
         LayerSource::Horizon => "Horizon".into(),
         LayerSource::Orbit => "Orbit".into(),
         LayerSource::Scope => "Scope".into(),
+        LayerSource::Glitch => "Glitch".into(),
     }
 }
 
@@ -244,11 +261,14 @@ impl App {
                 ui.ctx().set_cursor_icon(CursorIcon::Move);
             }
         }
-        if mini && hit.clicked() {
+        if hit.clicked() {
+            // The second click can land on F7's sidebar after a preview opens.
+            self.preview_click =
+                ui.input(|i| i.pointer.interact_pos().map(|pos| (self.view, i.time, pos)));
             self.view = View::Visuals;
         }
         if mini {
-            hit.on_hover_text("Click for F7 · Drag the selected video layer");
+            hit.on_hover_text("Click for F7 · Double-click for fullscreen · Drag to move");
         }
     }
 
@@ -264,6 +284,13 @@ impl App {
                 .clicked()
             {
                 self.visuals.hide_layers = !self.visuals.hide_layers;
+            }
+            if ui
+                .button("Fullscreen")
+                .on_hover_text("Double-click the scene · Esc to exit")
+                .clicked()
+            {
+                self.enter_presentation(ui.ctx(), View::Visuals);
             }
             if !self.visuals.hide_layers {
                 ui.separator();

@@ -24,8 +24,71 @@ pub struct Deck {
 #[derive(Default)]
 pub(super) struct Picture {
     texture: Option<TextureHandle>,
-    current: Option<(String, usize)>,
+    current: Option<(String, Moment)>,
 }
+// A quantized crossfade between adjacent decoded frames. Never interpolate
+// beyond trim points or across a loop cut.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Moment {
+    frame: usize,
+    next: usize,
+    mix: u8,
+}
+
+impl Moment {
+    const STEP: usize = 48000 / FPS;
+    fn new(pos: usize, start: usize, end: usize, reverse: bool) -> Self {
+        let frame = pos / Self::STEP;
+        let next = if reverse {
+            frame.saturating_sub(1).max(start)
+        } else {
+            (frame + 1).min(end.saturating_sub(1))
+        };
+        let mix = if frame == next {
+            0
+        } else {
+            ((pos % Self::STEP) * 256 / Self::STEP) as u8
+        };
+        Self { frame, next, mix }
+    }
+
+    pub fn instrument(i: &Instrument, pos: usize) -> Self {
+        let count = i.video.as_ref().map_or(0, |v| v.pixels.len() / FRAME);
+        let end = if i.video_end == 0 {
+            count
+        } else {
+            count.min(i.video_end as usize)
+        };
+        Self::new(pos, i.video_start as usize, end, i.video_reverse)
+    }
+
+    fn image(self, video: &Video) -> ColorImage {
+        let pixels = |index: usize| &video.pixels[index * FRAME..(index + 1) * FRAME];
+        let a = pixels(self.frame);
+        if self.mix == 0 || self.next >= video.pixels.len() / FRAME {
+            return ColorImage::from_rgb([WIDTH, HEIGHT], a);
+        }
+        let b = pixels(self.next);
+        let mix = u16::from(self.mix);
+        let pixels = a
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(b.as_chunks::<3>().0.iter())
+            .map(|(a, b)| {
+                let channel = |k: usize| {
+                    ((u16::from(a[k]) * (256 - mix) + u16::from(b[k]) * mix + 128) >> 8) as u8
+                };
+                Color32::from_rgb(channel(0), channel(1), channel(2))
+            })
+            .collect();
+        ColorImage {
+            size: [WIDTH, HEIGHT],
+            pixels,
+        }
+    }
+}
+
 impl Default for Deck {
     fn default() -> Self {
         Self {
@@ -189,19 +252,27 @@ impl Deck {
         p.rect_filled(r, 5., Color32::BLACK);
         let source = if browser && let Some(media) = &self.candidate {
             let frame = if self.audition {
-                player.preview_position().unwrap_or(0) * FPS / 48000
+                player.preview_position().unwrap_or(0)
             } else {
                 0
             };
-            Some((&media.0, frame, 1.))
+            Some((
+                &media.0,
+                Moment::new(frame, 0, media.0.pixels.len() / FRAME, false),
+                1.,
+            ))
         } else {
             let (idx, frame) = player
-                .video_frame()
-                .unwrap_or((id, song.instruments[id].video_start as usize));
+                .video_position()
+                .unwrap_or((id, song.instruments[id].video_start as usize * Moment::STEP));
             song.instruments
                 .get(idx)
                 .filter(|i| i.kind == Kind::Video)
-                .and_then(|i| i.video.as_ref().map(|v| (v, frame, i.video_blend)))
+                .and_then(|i| {
+                    i.video
+                        .as_ref()
+                        .map(|v| (v, Moment::instrument(i, frame), i.video_blend))
+                })
         };
         let Some((video, frame, blend)) = source else {
             p.text(
@@ -217,12 +288,14 @@ impl Deck {
         if count == 0 {
             return;
         }
-        let frame = frame.min(count - 1);
+        if self.audition || player.video_frame().is_some() {
+            ui.ctx().request_repaint();
+        }
         self.picture.paint(&p, r, video, frame, blend, None);
         p.rect_filled(
             Rect::from_min_size(
                 r.left_bottom() - vec2(0., 2.),
-                vec2(r.width() * (frame + 1) as f32 / count as f32, 2.),
+                vec2(r.width() * (frame.frame + 1) as f32 / count as f32, 2.),
             ),
             0.,
             AQUA,
@@ -236,11 +309,11 @@ impl Picture {
         p: &Painter,
         r: Rect,
         video: &Video,
-        frame: usize,
+        frame: Moment,
         blend: f32,
         camera: Option<space::Camera>,
     ) {
-        if blend <= 0. || frame >= video.pixels.len() / FRAME {
+        if blend <= 0. || frame.frame >= video.pixels.len() / FRAME {
             return;
         }
         if self
@@ -248,10 +321,7 @@ impl Picture {
             .as_ref()
             .is_none_or(|(path, f)| path != &video.path || *f != frame)
         {
-            let image = ColorImage::from_rgb(
-                [WIDTH, HEIGHT],
-                &video.pixels[frame * FRAME..(frame + 1) * FRAME],
-            );
+            let image = frame.image(video);
             if let Some(texture) = &mut self.texture {
                 texture.set(image, TextureOptions::LINEAR);
             } else {
@@ -474,6 +544,25 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn interpolation_respects_reverse_and_trim() {
+        let mut pixels = vec![0; FRAME * 2];
+        pixels[FRAME..].fill(200);
+        let v = Video {
+            pixels: pixels.into(),
+            ..Default::default()
+        };
+        for reverse in [false, true] {
+            let frame = usize::from(reverse);
+            let m = Moment::new(frame * Moment::STEP + Moment::STEP / 2, 0, 2, reverse);
+            assert_eq!(m.image(&v).pixels[0], Color32::from_gray(100));
+            assert_eq!(
+                Moment::new(frame * Moment::STEP + 1000, frame, frame + 1, reverse).mix,
+                0
+            );
+        }
+    }
+
     #[test]
     fn attaching_video_preserves_sampler_when_switching_engines() {
         let mut i = Instrument::preset(Kind::Sampler);

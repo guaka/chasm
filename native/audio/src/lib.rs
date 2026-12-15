@@ -499,6 +499,10 @@ impl Player {
     }
     /// Instrument ID and absolute video frame of the newest sounding clip.
     pub fn video_frame(&self) -> Option<(usize, usize)> {
+        self.video_position()
+            .map(|(id, pos)| (id, pos / (48000 / 20)))
+    }
+    pub fn video_position(&self) -> Option<(usize, usize)> {
         self.metrics
             .video
             .load(Relaxed)
@@ -506,6 +510,10 @@ impl Player {
             .map(|p| (p & 255, p >> 8))
     }
     pub fn audition_video(&self) -> Option<(usize, usize)> {
+        self.audition_video_position()
+            .map(|(id, pos)| (id, pos / (48000 / 20)))
+    }
+    pub fn audition_video_position(&self) -> Option<(usize, usize)> {
         self.metrics
             .audition_video
             .load(Relaxed)
@@ -513,6 +521,10 @@ impl Player {
             .map(|p| (p & 255, p >> 8))
     }
     pub fn track_video(&self, track: usize) -> Option<(usize, usize)> {
+        self.track_video_position(track)
+            .map(|(id, pos)| (id, pos / (48000 / 20)))
+    }
+    pub fn track_video_position(&self, track: usize) -> Option<(usize, usize)> {
         self.metrics
             .track_video
             .get(track)?
@@ -852,6 +864,7 @@ mod tests {
             rt.fill(&mut out, 1, Duration::ZERO);
             let frame = 5 - i % 4;
             assert_eq!(player.video_frame(), Some((0, frame)));
+            assert_eq!(player.video_position(), Some((0, frame * 2400 + 2398)));
             let expected = (frame + 1) as f32 / 16. * 100. / 127. * 0.6;
             let fade = if i % 4 == 0 { 96 } else { 0 };
             assert!(out[fade..].iter().all(|x| (x - expected).abs() < 1e-6));

@@ -13,7 +13,7 @@ pub(super) struct VideoClock {
     instrument: usize,
     age: u64,
     cursor: f64,
-    frame: usize,
+    position: usize,
     wrapped: bool,
 }
 
@@ -25,7 +25,7 @@ impl VideoClock {
         }
     }
     pub(super) fn packed(&self) -> usize {
-        1 + (self.frame << 8) + self.instrument
+        1 + (self.position << 8) + self.instrument
     }
     pub(super) fn step(
         &mut self,
@@ -65,7 +65,8 @@ impl VideoClock {
             }
         };
         let source = index(offset);
-        self.frame = source / FRAME_SAMPLES;
+        // Absolute picture index plus progress in playback direction, also in reverse.
+        self.position = source / FRAME_SAMPLES * FRAME_SAMPLES + offset % FRAME_SAMPLES;
         let mut audio = 0.;
         if let Some(s) = inst.sample.as_ref() {
             let next = if offset + 1 < len {
@@ -281,7 +282,9 @@ impl Voice {
     }
 
     pub fn video_frame(&self) -> Option<(u64, usize, usize)> {
-        self.video.as_ref().map(|v| (v.age, v.instrument, v.frame))
+        self.video
+            .as_ref()
+            .map(|v| (v.age, v.instrument, v.position))
     }
 
     fn sample(&mut self, inst: &Instrument, ratio: f32) -> f32 {
