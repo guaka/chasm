@@ -74,7 +74,7 @@ Open **F3 → Master FX**. Both sends return before the master fader. Enable the
 
 ### Visuals and Commons video loops
 
-Press **F7** or start with `cargo run --release -p chasm-desktop -- --visuals`. Horizon draws a moving landscape, Orbit wraps the waveform into rings and Scope plots the live signal. These work offline. Toggle **Browse clips** to give the visuals the full panel.
+Press **F7** or start with `cargo run --release -p chasm-desktop -- --visuals`. Horizon draws a moving landscape, Orbit wraps the waveform into rings and Scope plots the live signal. These work offline. A live preview stays in the bottom-right corner of every other view. Click it to open F7 with the same scene and video loop. Toggle **Browse clips** to give the visuals the full panel.
 
 Search [Wikimedia Commons](https://commons.wikimedia.org/) for a subject like waves, clouds or neon. Each page shows CC0, CC BY and CC BY-SA matches sorted by duration. Click a title to load a muted preview of the first six seconds or less. Preview decoding requires FFmpeg (`brew install ffmpeg` on macOS) and accepts downloads up to 64 MiB. Search and decoding run in the background.
 

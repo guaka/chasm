@@ -165,17 +165,19 @@ impl App {
                 panel().show(ui, |ui| {
                     ui.set_width(232.);
                     ui.set_min_height(height - 26.);
-                    ScrollArea::vertical()
-                        .id_salt(("rack", self.master_rack))
-                        .show(ui, |ui| {
-                            if self.master_rack {
-                                changed |= self.master_controls(ui);
-                            } else {
-                                ui.push_id(selected, |ui| {
-                                    changed |= self.rack(ui, selected);
-                                });
-                            }
-                        });
+                    self.with_preview(ui, false, |app, ui| {
+                        ScrollArea::vertical()
+                            .id_salt(("rack", app.master_rack))
+                            .show(ui, |ui| {
+                                if app.master_rack {
+                                    changed |= app.master_controls(ui);
+                                } else {
+                                    ui.push_id(selected, |ui| {
+                                        changed |= app.rack(ui, selected);
+                                    });
+                                }
+                            });
+                    });
                 })
             });
         });

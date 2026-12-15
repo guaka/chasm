@@ -523,7 +523,9 @@ impl App {
                 .max_width(410.)
                 .frame(panel())
                 .show(ctx, |ui| {
-                    ScrollArea::vertical().show(ui, |ui| self.inspector(ui))
+                    self.with_preview(ui, false, |app, ui| {
+                        ScrollArea::vertical().show(ui, |ui| app.inspector(ui));
+                    })
                 });
         }
         CentralPanel::default()
@@ -532,9 +534,9 @@ impl App {
                 View::Pattern => self.grid(ui),
                 View::Mixer => self.mixer(ui),
                 View::Samples => self.samples(ui),
-                View::Order => self.order(ui),
+                View::Order => self.with_preview(ui, true, |app, ui| app.order(ui)),
                 View::Visuals => self.visuals.draw(ui, &self.player),
-                View::Help => panels::help(ui),
+                View::Help => self.with_preview(ui, true, |_, ui| panels::help(ui)),
             });
         // The tracker uses Tab to change tracks. egui also tries to focus a toolbar button.
         self.autosave();
@@ -563,6 +565,41 @@ mod tests {
             pressed: true,
             repeat: false,
             modifiers: Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    #[ignore = "Opens the default audio device"]
+    fn preview_opens_visuals_from_every_view() {
+        let ctx = Context::default();
+        let mut app = App::new(&ctx);
+        let pos = pos2(990., 565.);
+        for view in [
+            View::Pattern,
+            View::Mixer,
+            View::Samples,
+            View::Order,
+            View::Help,
+        ] {
+            app.view = view;
+            draw(&ctx, &mut app, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                draw(
+                    &ctx,
+                    &mut app,
+                    vec![Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    }],
+                );
+            }
+            assert!(
+                app.view == View::Visuals,
+                "preview failed for view {}",
+                view as usize
+            );
         }
     }
 

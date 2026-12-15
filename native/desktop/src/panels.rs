@@ -367,7 +367,7 @@ impl App {
 }
 
 pub fn help(ui: &mut Ui) {
-    ScrollArea::vertical().show(ui, |ui| {
+    ScrollArea::both().show(ui, |ui| {
         ui.heading("Keyboard & automation");
         ui.add_space(12.);
         Grid::new("reference").spacing([32.,12.]).striped(true).show(ui,|ui|{
