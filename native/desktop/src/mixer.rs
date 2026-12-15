@@ -19,28 +19,102 @@ fn text(ui: &Ui, at: Pos2, value: &str, color: Color32) {
 
 #[derive(Clone, Copy)]
 enum Control {
-    Volume,
+    Master { peak: f32 },
+    Volume { peak: f32 },
     Pan,
     SendA,
     SendB,
 }
 
-fn bar(ui: &mut Ui, width: f32, x: &mut f32, kind: Control) -> bool {
+// egui keeps drag ownership on the first widget. Share its column and
+// pointer segment before laying out rows so upward and downward sweeps agree.
+#[derive(Clone, Copy)]
+struct Sweep {
+    column: Control,
+    from: Pos2,
+    to: Pos2,
+    started: bool,
+}
+
+impl Sweep {
+    fn read(ui: &Ui) -> Option<Self> {
+        let ctx = ui.ctx();
+        let id = ctx.dragged_id().or_else(|| ctx.drag_stopped_id())?;
+        let to = ui.input(|i| i.pointer.interact_pos())?;
+        let (column, from) = ctx.data_mut(|d| {
+            let previous = d.get_temp::<(Control, Pos2)>(id)?;
+            d.insert_temp(id, (previous.0, to));
+            Some(previous)
+        })?;
+        Some(Self {
+            column,
+            from,
+            to,
+            started: ctx.drag_started_id() == Some(id),
+        })
+    }
+
+    fn position(self, kind: Control, rect: Rect) -> Option<f32> {
+        if std::mem::discriminant(&kind) != std::mem::discriminant(&self.column) {
+            return None;
+        }
+        if !rect.is_positive() {
+            return None;
+        }
+        let row = rect.y_range();
+        if row.contains(self.to.y) {
+            return Some(self.to.x);
+        }
+        if row.contains(self.from.y) {
+            return self.started.then_some(self.from.x);
+        }
+        // A fast diagonal drag can jump over several complete rows.
+        let dy = self.to.y - self.from.y;
+        if dy == 0. {
+            return None;
+        }
+        let t = (rect.center().y - self.from.y) / dy;
+        (0.0..=1.0)
+            .contains(&t)
+            .then_some(self.from.x + t * (self.to.x - self.from.x))
+    }
+}
+
+fn bar(ui: &mut Ui, width: f32, x: &mut f32, kind: Control, sweep: Option<Sweep>) -> bool {
     let (color, caption, reset) = match kind {
-        Control::Volume => (LIME, "Volume in dB", 0.72),
+        Control::Volume { .. } | Control::Master { .. } => (LIME, "Volume in dB", 0.72),
         Control::Pan => (Color32::LIGHT_BLUE, "Pan", 0.),
         Control::SendA => (AQUA, "Send A · Delay", 0.),
         Control::SendB => (PEACH, "Send B · Reverb", 0.),
     };
     let pan = matches!(kind, Control::Pan);
     let before = *x;
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 24.), Sense::click_and_drag());
+    let (mut rect, response) = ui.allocate_exact_size(vec2(width, 24.), Sense::click_and_drag());
+    // Keep the entire strip draggable, including the live peak display.
+    if let Control::Volume { peak } | Control::Master { peak } = kind {
+        let mut strip = rect;
+        strip.set_top(rect.bottom() - 5.);
+        meter(ui, strip, peak);
+        rect.set_bottom(strip.top() - 1.);
+    }
+    if !matches!(kind, Control::Master { .. })
+        && response.is_pointer_button_down_on()
+        && ui.input(|i| i.pointer.primary_pressed())
+        && let Some(start) = ui.input(|i| i.pointer.press_origin())
+    {
+        ui.data_mut(|d| d.insert_temp(response.id, (kind, start)));
+    }
+    let pointer = if let Some(sweep) = sweep {
+        sweep.position(kind, response.rect.intersect(ui.clip_rect()))
+    } else if response.clicked() || response.dragged() {
+        response.interact_pointer_pos().map(|p| p.x)
+    } else {
+        None
+    };
     if response.double_clicked() {
         *x = reset;
-    } else if (response.clicked() || response.dragged())
-        && let Some(p) = response.interact_pointer_pos()
-    {
-        let pos = ((p.x - rect.left()) / width).clamp(0., 1.);
+    } else if let Some(px) = pointer {
+        let pos = ((px - rect.left()) / width).clamp(0., 1.);
         *x = if pan {
             if (pos - 0.5).abs() < 0.035 {
                 0.
@@ -70,21 +144,28 @@ fn bar(ui: &mut Ui, width: f32, x: &mut f32, kind: Control) -> bool {
         painter.vline(handle, rect.y_range(), stroke);
     }
     let value = match kind {
-        Control::Volume => db(*x),
+        Control::Volume { .. } | Control::Master { .. } => db(*x),
         Control::Pan if *x == 0. => "C".into(),
         Control::Pan => format!("{} {:.0}", if *x < 0. { "L" } else { "R" }, x.abs() * 100.),
         _ => format!("{:.0}%", *x * 100.),
     };
     text(ui, rect.center(), &value, Color32::WHITE);
+    let mut help = format!("{caption} · Drag to adjust, double-click to reset");
+    if !matches!(kind, Control::Master { .. }) {
+        help.push_str("\nSweep vertically to adjust the same control across tracks");
+    }
+    if let Control::Volume { peak } | Control::Master { peak } = kind {
+        help.push_str(&format!("\nPost-fader peak  {} dBFS", db(peak)));
+    }
     response
         .on_hover_cursor(CursorIcon::ResizeHorizontal)
-        .on_hover_text(format!("{caption} · Drag to adjust, double-click to reset"));
+        .on_hover_text(help);
     *x != before
 }
 
-fn meter(ui: &mut Ui, width: f32, peak: f32) {
-    let (r, response) = ui.allocate_exact_size(vec2(width, 12.), Sense::hover());
-    let count = (width / 4.).floor() as usize;
+fn meter(ui: &Ui, r: Rect, peak: f32) {
+    let count = (r.width() / 4.).round().max(1.) as usize;
+    let step = r.width() / count as f32;
     let level = (1. + 20. * peak.max(0.001).log10() / 60.).clamp(0., 1.);
     for n in 0..count {
         let fraction = n as f32 / count as f32;
@@ -96,12 +177,14 @@ fn meter(ui: &mut Ui, width: f32, peak: f32) {
             LIME
         };
         ui.painter().rect_filled(
-            Rect::from_min_size(r.min + vec2(n as f32 * 4., 0.), vec2(3., 12.)),
+            Rect::from_min_size(
+                r.min + vec2(n as f32 * step, 0.),
+                vec2(step - 1., r.height()),
+            ),
             0.,
             color,
         );
     }
-    response.on_hover_text(format!("Post-fader audio   {} dBFS", db(peak)));
 }
 
 fn toggle(ui: &mut Ui, name: &str, on: &mut bool, color: Color32, help: &str) -> bool {
@@ -143,8 +226,15 @@ impl App {
                 changed = true;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                meter(ui, 100., self.player.meter());
-                changed |= bar(ui, 128., &mut self.song.master, Control::Volume);
+                changed |= bar(
+                    ui,
+                    192.,
+                    &mut self.song.master,
+                    Control::Master {
+                        peak: self.player.meter(),
+                    },
+                    None,
+                );
                 if ui
                     .selectable_label(self.master_rack, "Master FX")
                     .on_hover_text("Multiband compressor and maximizer")
@@ -191,23 +281,20 @@ impl App {
         let mut changed = false;
         let solo = self.song.tracks.iter().any(|t| t.solo);
         ui.spacing_mut().item_spacing = vec2(5., 3.);
-        let flex = width - 248.;
+        let flex = width - 243.;
         let widths = [
             108.,
             57.,
-            flex * 0.17,
-            flex * 0.29,
+            flex * 0.46,
             flex * 0.18,
             flex * 0.18,
             flex * 0.18,
             48.,
         ];
         ui.horizontal(|ui| {
-            for (j, title) in [
-                "TRACK", "M   S", "LEVEL", "VOL dB", "PAN", "A DELAY", "B ROOM", "FX",
-            ]
-            .iter()
-            .enumerate()
+            for (j, title) in ["TRACK", "M   S", "VOL dB", "PAN", "A DELAY", "B ROOM", "FX"]
+                .iter()
+                .enumerate()
             {
                 let (r, _) = ui.allocate_exact_size(vec2(widths[j], 24.), Sense::hover());
                 text(
@@ -215,8 +302,8 @@ impl App {
                     r.center(),
                     title,
                     match j {
-                        5 => AQUA,
-                        6 => PEACH,
+                        4 => AQUA,
+                        5 => PEACH,
                         _ => MUTED,
                     },
                 );
@@ -226,6 +313,7 @@ impl App {
         ScrollArea::vertical()
             .id_salt("mixer tracks")
             .show(ui, |ui| {
+                let sweep = Sweep::read(ui);
                 for (n, t) in self.song.tracks.iter_mut().enumerate() {
                     ui.push_id(n, |ui| {
                         let active = !self.master_rack && n == *selected;
@@ -267,18 +355,25 @@ impl App {
                             }
                             edited |= toggle(ui, "M", &mut t.mute, PEACH, "Mute");
                             edited |= toggle(ui, "S", &mut t.solo, LIME, "Solo");
-                            meter(ui, widths[2], self.player.track_meter(n));
-                            edited |= bar(ui, widths[3], &mut t.volume, Control::Volume);
-                            edited |= bar(ui, widths[4], &mut t.pan, Control::Pan);
-                            edited |= bar(ui, widths[5], &mut t.sends[0], Control::SendA);
-                            edited |= bar(ui, widths[6], &mut t.sends[1], Control::SendB);
+                            edited |= bar(
+                                ui,
+                                widths[2],
+                                &mut t.volume,
+                                Control::Volume {
+                                    peak: self.player.track_meter(n),
+                                },
+                                sweep,
+                            );
+                            edited |= bar(ui, widths[3], &mut t.pan, Control::Pan, sweep);
+                            edited |= bar(ui, widths[4], &mut t.sends[0], Control::SendA, sweep);
+                            edited |= bar(ui, widths[5], &mut t.sends[1], Control::SendB, sweep);
                             let fx = if t.effects.is_empty() {
                                 "+".into()
                             } else {
                                 t.effects.len().to_string()
                             };
                             if ui
-                                .add_sized([widths[7], 24.], Button::new(fx).truncate())
+                                .add_sized([widths[6], 24.], Button::new(fx).truncate())
                                 .on_hover_text("Edit inserts")
                                 .clicked()
                             {
@@ -288,7 +383,9 @@ impl App {
                         });
                         if edited {
                             changed = true;
-                            *selected = n;
+                            if sweep.is_none_or(|s| r.y_range().contains(s.to.y)) {
+                                *selected = n;
+                            }
                         }
                     });
                 }
@@ -542,4 +639,91 @@ fn reduction_meter(ui: &mut Ui, db: f32) {
         ui.painter().rect_filled(bar, 2., PEACH);
         label(ui, format!("{:.1} dB", db));
     });
+}
+
+#[test]
+fn volume_meter_shares_the_fader_hit_area() {
+    let ctx = egui::Context::default();
+    let mut gain = 0.72;
+    let mut frame = |peak, events| {
+        let _ = ctx.run(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    bar(ui, 200., &mut gain, Control::Volume { peak }, None);
+                });
+            },
+        );
+        gain
+    };
+    assert_eq!(frame(0., vec![]), 0.72);
+    assert_eq!(frame(1., vec![]), 0.72);
+    let pos = pos2(50., 22.);
+    let button = |pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    frame(0.5, vec![Event::PointerMoved(pos), button(true)]);
+    assert_eq!(frame(0.5, vec![button(false)]), 0.25);
+    frame(0.5, vec![button(true)]);
+    assert_eq!(frame(0.5, vec![button(false)]), 0.72);
+}
+
+#[test]
+fn sweep_crosses_rows_in_both_directions_and_locks_column() {
+    let ctx = egui::Context::default();
+    let mut sends = [0.; 3];
+    let mut pans = [0.; 3];
+    let mut frame = |events| {
+        let _ = ctx.run(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(4., 6.);
+                    let sweep = Sweep::read(ui);
+                    for i in 0..3 {
+                        ui.horizontal(|ui| {
+                            bar(ui, 100., &mut sends[i], Control::SendA, sweep);
+                            bar(ui, 100., &mut pans[i], Control::Pan, sweep);
+                        });
+                    }
+                });
+            },
+        );
+        (sends, pans)
+    };
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    frame(vec![]);
+    let start = pos2(20., 12.);
+    frame(vec![Event::PointerMoved(start), button(start, true)]);
+    assert_eq!(
+        frame(vec![Event::PointerMoved(pos2(80., 72.))]),
+        ([0.2, 0.5, 0.8], [0.; 3])
+    );
+    assert_eq!(
+        frame(vec![Event::PointerMoved(pos2(150., 42.))]),
+        ([0.2, 1., 0.8], [0.; 3])
+    );
+    let end = pos2(40., 12.);
+    assert_eq!(
+        frame(vec![Event::PointerMoved(end), button(end, false)]),
+        ([0.4, 1., 0.8], [0.; 3])
+    );
+    assert_eq!(
+        frame(vec![Event::PointerMoved(pos2(10., 72.))]),
+        ([0.4, 1., 0.8], [0.; 3])
+    );
 }
